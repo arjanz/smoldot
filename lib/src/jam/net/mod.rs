@@ -22,7 +22,7 @@
 //! delimited and retained as opaque bodies; their commitments are not checked.
 //!
 //! Memory holds at most `max_streams` frames, each bounded by the larger of
-//! `max_message_size` and `max_warp_message_size`, plus `max_pending_requests`
+//! the generic, block, state and warp ceilings, plus `max_pending_requests`
 //! request records and decoded objects bounded by the frame and Params.
 //! Output backpressure retains at most one outgoing frame per stream. The
 //! caller must bound transport buffers and event retention, and enforce open,
@@ -215,6 +215,7 @@ enum UpState {
 pub struct Connection {
     params: Params,
     limits: Limits,
+    block_message_size: usize,
     state_message_size: usize,
     handshake: Vec<u8>,
     up: UpState,
@@ -248,6 +249,7 @@ impl Connection {
         }
         Ok(Self {
             params,
+            block_message_size: limits.max_message_size,
             state_message_size: limits.max_message_size,
             limits,
             handshake,
@@ -257,6 +259,19 @@ impl Connection {
             next_request: 0,
             closed: false,
         })
+    }
+
+    /// Sets the bounded CE128 response size without changing other streams.
+    pub fn set_block_message_size(&mut self, max: usize) -> Result<(), Error> {
+        if !(37..=64 * 1024 * 1024).contains(&max)
+            || !self.streams.is_empty()
+            || !self.pending.is_empty()
+            || self.up != UpState::Needed
+        {
+            return Err(Error::InvalidState);
+        }
+        self.block_message_size = max;
+        Ok(())
     }
 
     /// Set a separate hard CE129 ceiling before opening streams. This leaves
@@ -651,7 +666,13 @@ impl Connection {
                     // Wait until the caller has committed FIN before reporting success.
                     Ok(None)
                 } else {
-                    ce.read(&mut remaining, peer_fin, &self.params, &self.limits)
+                    ce.read(
+                        &mut remaining,
+                        peer_fin,
+                        &self.params,
+                        self.block_message_size,
+                        self.limits.max_body_bytes,
+                    )
                 }
             }
         };

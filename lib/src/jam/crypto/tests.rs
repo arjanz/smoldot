@@ -2,7 +2,6 @@
 
 use super::*;
 use crate::jam::test_support::{fixture_dir, json_bytes, json_files, load_json};
-use ark_vrf::{ietf::Prover as _, reexports::ark_ff::PrimeField as _};
 
 fn bytes<const N: usize>(hex: &str) -> [u8; N] {
     hex::decode(hex).unwrap().try_into().unwrap()
@@ -41,38 +40,30 @@ fn ed25519_rfc8032() {
 }
 
 #[test]
-fn ed25519_rejects_noncanonical_points() {
+fn ed25519_applies_zip215_to_noncanonical_encodings() {
     let mut identity = [0; 32];
     identity[0] = 1;
     let mut signature = [0; 64];
     signature[..32].copy_from_slice(&identity);
-    // RFC8032's cofactored equation does not itself exclude identity keys.
-    assert!(ed25519_verify(&identity, b"message", &signature));
+    // ZIP-215 accepts these aliases. GRANDPA excludes small-order authority keys.
     let mut noncanonical = [255; 32];
-    noncanonical[0] = 0xee; // y = p + 1, another ZIP-215 encoding of identity.
+    noncanonical[0] = 0xee; // y = p + 1, an alias of the identity.
     noncanonical[31] = 0x7f;
     let mut negative_zero = identity;
     negative_zero[31] = 0x80;
-    for bad in [noncanonical, negative_zero] {
-        // Establish the acceptance difference from the existing ZIP-215 verifier.
-        assert!(
-            ed25519_zebra::VerificationKey::try_from(bad)
-                .unwrap()
-                .verify(&ed25519_zebra::Signature::from(signature), b"message")
-                .is_ok()
-        );
-        assert!(!ed25519_verify(&bad, b"message", &signature));
-        let mut bad_signature = signature;
-        bad_signature[..32].copy_from_slice(&bad);
-        assert!(!ed25519_verify(&identity, b"message", &bad_signature));
+    for key in [identity, noncanonical, negative_zero] {
+        assert!(ed25519_verify(&key, b"message", &signature));
+        let mut alias_signature = signature;
+        alias_signature[..32].copy_from_slice(&key);
+        assert!(ed25519_verify(&identity, b"message", &alias_signature));
     }
 }
 
 fn signed() -> ([u8; 32], [u8; 96]) {
-    let secret = bandersnatch::Secret::from_seed(b"smoldot JAM encoding regression");
+    let secret = bandersnatch::Secret::from_seed(blake2b_256(b"smoldot JAM encoding regression"));
     let input = bandersnatch::Input::new(b"context").unwrap();
     let output = secret.output(input);
-    let proof = secret.prove(input, output, b"aux");
+    let proof = secret.prove_thin(bandersnatch::VrfIo { input, output }, b"aux");
     let mut public = [0; 32];
     secret
         .public()
@@ -96,24 +87,6 @@ fn canonical_encodings() {
             Err(VrfError::InvalidEncoding)
         );
     }
-    // Adding the scalar modulus leaves ark-vrf's decoded challenge unchanged.
-    let modulus = bandersnatch::ScalarField::MODULUS;
-    let mut noncanonical = signature;
-    let mut carry = 0u128;
-    for (chunk, limb) in noncanonical[32..64].chunks_exact_mut(8).zip(modulus.0) {
-        let sum =
-            u128::from(u64::from_le_bytes(chunk.try_into().unwrap())) + u128::from(limb) + carry;
-        chunk.copy_from_slice(&sum.to_le_bytes()[..8]);
-        carry = sum >> 64;
-    }
-    assert_eq!(carry, 0);
-    let reduced = bandersnatch::IetfProof::deserialize_compressed(&noncanonical[32..]).unwrap();
-    let original = bandersnatch::IetfProof::deserialize_compressed(&signature[32..]).unwrap();
-    assert_eq!(reduced.c, original.c);
-    assert_eq!(
-        bandersnatch_vrf_verify(&public, b"context", b"aux", &noncanonical),
-        Err(VrfError::InvalidEncoding)
-    );
     let mut identity = [0; 32];
     identity[0] = 1;
     // y=0 is a small-order point, y=1 is the identity, all-ones is invalid.
@@ -161,48 +134,22 @@ fn vrf_tampering() {
 }
 
 #[test]
-fn captured_real_seals_and_entropy() {
+fn legacy_polkajam_seals_are_rejected() {
     let paths = json_files(&fixture_dir().join("polkajam/headers"));
     assert!(paths.len() >= 3);
-    let mut fallback = 0;
-    let mut tickets = 0;
-    for path in &paths {
-        let fixture = load_json(path);
+    for path in paths {
+        let fixture = load_json(&path);
         let field = |name: &str| json_bytes(&fixture[name]);
         let public: [u8; 32] = field("author_bandersnatch").try_into().unwrap();
         let seal: [u8; 96] = field("seal_signature_hex").try_into().unwrap();
-        let entropy: [u8; 96] = field("entropy_signature_hex").try_into().unwrap();
-        let header = field("header_hex");
-        let aux = field("seal_aux_hex");
-        assert_eq!(header, [aux.as_slice(), &seal].concat());
-        assert_eq!(blake2b_256(&header).as_slice(), field("header_hash"));
-        let entry = &fixture["sealing_entry"];
-        let mut context = if entry.get("key").is_some() {
-            fallback += 1;
-            assert_eq!(public, bytes::<32>(entry["key"].as_str().unwrap()));
-            b"jam_fallback_seal".to_vec()
-        } else {
-            tickets += 1;
-            b"jam_ticket_seal".to_vec()
-        };
-        context.extend_from_slice(&field("eta3_used_for_seal"));
-        if entry.get("key").is_none() {
-            context.push(u8::try_from(entry["attempt"].as_u64().unwrap()).unwrap());
-        }
-        assert_eq!(context, field("seal_context_hex"));
-        let output = bandersnatch_vrf_verify(&public, &context, &aux, &seal)
-            .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
-        assert_eq!(output.0.as_slice(), field("seal_vrf_output"));
-        if entry.get("key").is_none() {
-            assert_eq!(output.0, bytes::<32>(entry["id"].as_str().unwrap()));
-        }
-        tampering(&public, &context, &aux, &seal);
-        let entropy_context = [b"jam_entropy".as_slice(), &output.0].concat();
-        assert_eq!(entropy_context, field("entropy_context_hex"));
-        assert!(field("entropy_aux_hex").is_empty());
-        let output = bandersnatch_vrf_verify(&public, &entropy_context, &[], &entropy).unwrap();
-        assert_eq!(output.0.as_slice(), field("entropy_vrf_output"));
-        tampering(&public, &entropy_context, &[], &entropy);
+        assert!(
+            bandersnatch_vrf_verify(
+                &public,
+                &field("seal_context_hex"),
+                &field("seal_aux_hex"),
+                &seal,
+            )
+            .is_err()
+        );
     }
-    assert!(fallback > 0 && tickets > 0);
 }

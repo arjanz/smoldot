@@ -1214,6 +1214,40 @@ fn external_captured_frames() {
 }
 
 #[test]
+fn ce128_has_its_own_frame_limit() {
+    let mut c = connection_with(|limits| limits.max_body_bytes = 8192).unwrap();
+    assert_eq!(
+        c.set_block_message_size(64 * 1024 * 1024 + 1),
+        Err(Error::InvalidState)
+    );
+    c.set_block_message_size(8192).unwrap();
+    open_up(&mut c);
+    drain(&mut c, 1, 4096);
+    feed(&mut c, 1, &frame(&handshake().encode()), 4096);
+    let mut response = block();
+    // One 4096-byte preimage, whose canonical length is 0x90, 0x00.
+    response.body = vec![0, 1, 0, 0, 0, 0, 0x90, 0];
+    response.body.resize(response.body.len() + 4096 + 5, 0);
+    let request_id = sent(&mut c, Req::Blocks(request()));
+    let wire = frame(&response.encode(&tiny_params()));
+    assert!(wire.len() > 4096);
+    assert!(feed(&mut c, 2, &wire, 4096).is_empty());
+    assert_eq!(
+        c.read_write(2, &[], true, &mut []).event,
+        Some(Event::BlockResponse {
+            request_id,
+            blocks: vec![response],
+        })
+    );
+    sent(&mut c, Req::Justification([42; 32]));
+    assert_eq!(
+        c.read_write(2, &4097u32.to_le_bytes(), false, &mut [])
+            .event,
+        Some(Event::ProtocolError(ProtocolError::MessageTooLarge))
+    );
+}
+
+#[test]
 fn ce130_fragmentation_and_fin_gate() {
     // Deliberately opaque: this layer must not claim consensus verification.
     let proof = vec![9; 300];

@@ -64,7 +64,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut tick = Instant::now();
     let mut round = 0u64;
     let mut slot_key = [0u8; 31];
-    slot_key[0] = 11; // GP-0.8.0 Appendix D, C(11).
+    slot_key[0] = 11; // GP-0.8.1 Appendix D, C(11).
     let slot_key = STANDARD.encode(slot_key);
     let mut verified_reads = 0u64;
     smol::block_on(async {

@@ -644,10 +644,13 @@ pub(crate) fn skip_extrinsic(params: &Params, bytes: &[u8]) -> Result<usize, Dec
     }
     let validators = usize::from(params.max_validators);
     fixed(&mut input, usize::from(params.max_tickets_per_ext), 785)?;
-    let preimages = input.length(input.bytes.len() / 5)?;
+    let preimages = input.length(256)?;
+    let mut preimage_budget = 32 * 1024 * 1024;
     for _ in 0..preimages {
         input.take(4)?;
-        blob(&mut input)?;
+        let len = input.length(preimage_budget)?;
+        input.take(len)?;
+        preimage_budget -= len;
     }
     let guarantees = input.length(usize::from(params.core_count))?;
     for _ in 0..guarantees {
@@ -678,7 +681,7 @@ pub(crate) fn skip_extrinsic(params: &Params, bytes: &[u8]) -> Result<usize, Dec
     fixed(
         &mut input,
         validators,
-        32 + usize::from(params.core_count).div_ceil(8) + 2 + 64,
+        usize::from(params.core_count).div_ceil(8) + 2 + 64,
     )?;
     // Disputes is a tuple of three separately counted lists. The Gray Paper sets
     // no cap on verdicts, so only the input length bounds the outer list.
@@ -2025,7 +2028,7 @@ mod tests {
         bytes.push(3);
         bytes.extend([0; 3 * 66]); // slot and signatures
         bytes.push(1);
-        bytes.extend([0; 32 + 1 + 2 + 64]); // assurance, ceil(2/8) bits
+        bytes.extend([0; 1 + 2 + 64]); // assurance, ceil(2/8) bits
         bytes.push(1);
         bytes.extend([0; 36]);
         bytes.push(1); // verdict and vote
@@ -2175,6 +2178,57 @@ mod tests {
         assert_eq!(
             Block::decode_sequence(&capture.params, &payload, capture.payload().len(), 64),
             Err(expected)
+        );
+    }
+
+    #[test]
+    fn gp081_extrinsic_delimits_blocks_with_assurances() {
+        let small = tiny_params();
+        let full = Params {
+            core_count: 341,
+            max_validators: 1023,
+            max_tickets_per_ext: 16,
+            epoch_len: 600,
+            ..tiny_params()
+        };
+        for (profile, params) in [("tiny", small), ("full", full)] {
+            let root = fixture_dir().join("gp081").join(profile);
+            let bytes = std::fs::read(root.join("block.bin")).unwrap();
+            let extrinsic = std::fs::read(root.join("extrinsic.bin")).unwrap();
+            assert_eq!(skip_extrinsic(&params, &extrinsic), Ok(extrinsic.len()));
+            let frames = [bytes.as_slice(), bytes.as_slice()].concat();
+            let blocks = Block::decode_sequence(&params, &frames, extrinsic.len() * 2, 2).unwrap();
+            assert_eq!(blocks.len(), 2);
+            assert!(blocks.iter().all(|block| block.body == extrinsic));
+            assert_eq!(blocks[0].encode(&params), bytes);
+        }
+    }
+
+    #[test]
+    fn gp081_preimage_count_and_aggregate_limits() {
+        let params = tiny_params();
+        let mut at_count = vec![0];
+        write_length(256, &mut at_count);
+        at_count.extend([0; 256 * 5 + 5]);
+        assert_eq!(skip_extrinsic(&params, &at_count), Ok(at_count.len()));
+        let mut too_many = vec![0];
+        write_length(257, &mut too_many);
+        assert_eq!(
+            skip_extrinsic(&params, &too_many),
+            Err(DecodeError::LengthLimit)
+        );
+
+        let budget = 32 * 1024 * 1024;
+        let mut at_budget = vec![0, 1, 0, 0, 0, 0];
+        write_length(budget, &mut at_budget);
+        at_budget.resize(at_budget.len() + budget + 5, 0);
+        assert_eq!(skip_extrinsic(&params, &at_budget), Ok(at_budget.len()));
+        at_budget[1] = 2;
+        let second_length = at_budget.len() - 1;
+        at_budget[second_length] = 1;
+        assert_eq!(
+            skip_extrinsic(&params, &at_budget),
+            Err(DecodeError::LengthLimit)
         );
     }
 

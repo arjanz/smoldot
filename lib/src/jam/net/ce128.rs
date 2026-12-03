@@ -2,7 +2,7 @@
 
 use alloc::vec::Vec;
 
-use super::{Event, Limits, ProtocolError, RequestError, RequestId, framing};
+use super::{Event, ProtocolError, RequestError, RequestId, framing};
 use crate::jam::{
     params::Params,
     types::{Block, BlockRequest, Direction},
@@ -41,13 +41,14 @@ impl Ce128 {
         input: &mut &[u8],
         fin: bool,
         params: &Params,
-        limits: &Limits,
+        max_message_size: usize,
+        max_body_bytes: usize,
     ) -> Result<Option<Event>, ProtocolError> {
         if !self.fin_sent {
             return Ok(None);
         }
         if !self.response_received {
-            let Some(payload) = self.reader.read(input, limits.max_message_size)? else {
+            let Some(payload) = self.reader.read(input, max_message_size)? else {
                 return if fin {
                     Err(ProtocolError::UnexpectedFin)
                 } else {
@@ -57,7 +58,7 @@ impl Ce128 {
             let blocks = Block::decode_sequence(
                 params,
                 &payload,
-                limits.max_body_bytes,
+                max_body_bytes,
                 usize::try_from(self.request.max_blocks).map_err(|_| {
                     ProtocolError::Decode(crate::jam::codec::DecodeError::LengthLimit)
                 })?,

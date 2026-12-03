@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later WITH Classpath-exception-2.0
 
-//! Safrole state a light client can maintain from headers alone (Gray Paper 0.8.0).
+//! Safrole state a light client can maintain from headers alone (Gray Paper 0.8.1).
 //!
 //! The state holds exactly what [`super::verify::verify_header`] needs: the entropy
 //! accumulator and its three epochal snapshots (`η`, C(6)), the active (`κ`) and

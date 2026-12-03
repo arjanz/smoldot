@@ -2,7 +2,7 @@
 
 This fork starts from Parity `skunert/jam-tip` at
 `fb3eb3bc7c30212cb1ce782d4281032d9a738785`. Its JAMSDK interface is an
-**in-process extension**, not a new JIP-2 wire standard. It targets GP 0.8.0 and
+**in-process extension**, not a new JIP-2 wire standard. It targets GP 0.8.1 and
 the prototype's PolkaJAM CE 130 finality format. CE 130 and CE 153 are not part
 of PyJAMaz's pinned public JAMNP-S revision.
 
@@ -40,8 +40,9 @@ proof arrival in case finality superseded a provisional commitment.
 
 Retained finalized headers and roots have a 512-record / 4 MiB encoded-header
 budget. The existing header tree has independent bounds. CE 129 has a separate
-32 MiB entry budget plus at most 496 64-byte boundary nodes; header/block
-budgets stay unchanged. A maximum 4,000,000-byte service-code preimage is tested
+32 MiB entry budget plus at most 496 64-byte boundary nodes. CE 128 is
+bounded to 64 MiB with adaptive batch reduction on overflow. A block may
+carry up to 256 preimages and 32 MiB aggregate preimage bytes. A maximum 4,000,000-byte service-code preimage is tested
 through both the native frame decoder and trie verifier.
 
 Catch-up pauses queued header imports before the block, epoch-record or byte

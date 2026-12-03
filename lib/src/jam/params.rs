@@ -9,7 +9,7 @@ use super::codec::{DecodeError, Decoder};
 pub struct Params {
     /// E: slots per epoch (`epoch_period` in PolkaJam).
     pub epoch_len: u32,
-    /// Upper bound on validator-set sizes: three times `core_count` (GP 0.8.0).
+    /// Upper bound on validator-set sizes: three times `core_count` (GP 0.8.1).
     pub max_validators: u16,
     /// P: seconds per slot (`slot_period_sec` in PolkaJam).
     pub slot_seconds: u32,
@@ -45,7 +45,7 @@ pub struct Params {
 }
 
 impl Params {
-    /// GP 0.8.0 Safrole permits independent set sizes in {6, 9, ..., 3C}.
+    /// GP 0.8.1 Safrole permits independent set sizes in {6, 9, ..., 3C}.
     pub(crate) fn is_valid_validator_count(&self, count: usize) -> bool {
         count >= 6 && count <= usize::from(self.max_validators) && count.is_multiple_of(3)
     }
@@ -53,7 +53,7 @@ impl Params {
     /// Decodes PolkaJam's encoded `ProtocolParameters`.
     ///
     /// Fields are fixed-width little-endian integers (not compact integers) in
-    /// PolkaJam's declaration order. GP 0.8.0 has 29 fields (122 bytes); other
+    /// PolkaJam's declaration order. GP 0.8.1 has 29 fields (122 bytes); other
     /// lengths are rejected. Validator counts are bounded by three times the core
     /// count. This parses the representation, not all protocol consistency
     /// constraints.

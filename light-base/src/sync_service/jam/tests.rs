@@ -9,9 +9,7 @@ use crate::{
     platform::{self, MultiStreamAddress, SubstreamDirection},
 };
 use alloc::{borrow::Cow, collections::VecDeque};
-use ark_vrf::{
-    ietf::Prover as _, reexports::ark_serialize::CanonicalSerialize as _, suites::bandersnatch,
-};
+use ark_vrf::{reexports::ark_serialize::CanonicalSerialize as _, suites::bandersnatch};
 use core::{
     future::Future,
     ops::{Deref, DerefMut},
@@ -880,7 +878,7 @@ async fn grandpa_key(seed: u8) -> (ed25519_zebra::SigningKey, [u8; 32]) {
 
 /// A Bandersnatch secret for sealing headers, and its public key.
 fn bandersnatch_key(seed: &[u8]) -> (bandersnatch::Secret, [u8; 32]) {
-    let secret = bandersnatch::Secret::from_seed(seed);
+    let secret = bandersnatch::Secret::from_seed(blake2b_256(seed));
     let mut public = [0; 32];
     secret
         .public()
@@ -889,13 +887,13 @@ fn bandersnatch_key(seed: &[u8]) -> (bandersnatch::Secret, [u8; 32]) {
     (secret, public)
 }
 
-/// An IETF VRF signature: the output point, then the proof.
+/// A Thin VRF signature: the output point, then the proof.
 fn vrf_sign(secret: &bandersnatch::Secret, context: &[u8], aux: &[u8]) -> [u8; 96] {
     let input = bandersnatch::Input::new(context).unwrap();
     let output = secret.output(input);
     let mut signature = [0; 96];
     output.serialize_compressed(&mut signature[..32]).unwrap();
-    (secret.prove(input, output, aux))
+    (secret.prove_thin(bandersnatch::VrfIo { input, output }, aux))
         .serialize_compressed(&mut signature[32..])
         .unwrap();
     signature
@@ -915,7 +913,7 @@ fn seal_fallback(
     let eta3 = state.entropy()[if epoch_changed { 2 } else { 3 }];
     let context = [b"jam_fallback_seal".as_slice(), &eta3].concat();
     let input = bandersnatch::Input::new(&context).unwrap();
-    let seal_output = &secret.output(input).hash()[..32];
+    let seal_output = &secret.output(input).hash::<32>();
     header.author_index = 0;
     let entropy_context = [b"jam_entropy".as_slice(), seal_output].concat();
     header.entropy_source = vrf_sign(secret, &entropy_context, &[]);

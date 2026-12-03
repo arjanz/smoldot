@@ -5,7 +5,8 @@
 //! ends.
 
 use super::{
-    FRAME_BYTES, IDLE_TIMEOUT, POOL_POLL, PREEMPT_POLL, State, TIMEOUT, WARP_BYTES,
+    BLOCK_FRAME_BYTES, FRAME_BYTES, IDLE_TIMEOUT, POOL_POLL, PREEMPT_POLL, State, TIMEOUT,
+    WARP_BYTES,
     discovery::{Peer, Release, Source},
     log::{End, Opt, Tag, Token, elapsed_ms, event, request_ended},
     warp::{Warp, warp_step},
@@ -441,7 +442,7 @@ pub(super) async fn drive_connection<P: PlatformRef>(
         net::Limits {
             max_message_size: FRAME_BYTES,
             max_warp_message_size: WARP_BYTES,
-            max_body_bytes: FRAME_BYTES,
+            max_body_bytes: BLOCK_FRAME_BYTES,
             max_leaves_in_handshake: 8,
             max_pending_requests: 2,
             max_streams: 4,
@@ -452,6 +453,9 @@ pub(super) async fn drive_connection<P: PlatformRef>(
     if connection
         .set_state_message_size(32 * 1024 * 1024 + 496 * 64)
         .is_err()
+        || connection
+            .set_block_message_size(BLOCK_FRAME_BYTES)
+            .is_err()
     {
         return End::Setup;
     }
@@ -764,6 +768,8 @@ impl<P: PlatformRef> Conn<'_, P> {
             drop(access);
             let incoming_limit = if InFlight::holds(&self.state_requested, request) {
                 FRAME_BYTES + 496 * 64 + 8
+            } else if InFlight::holds(&self.requested, request) {
+                BLOCK_FRAME_BYTES + 4
             } else if InFlight::holds(&self.warp_requested, request) {
                 WARP_BYTES + 4
             } else {

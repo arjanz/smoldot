@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later WITH Classpath-exception-2.0
 
-//! PolkaJam chain specifications and trusted checkpoints for GP 0.8.0.
+//! PolkaJam chain specifications and trusted checkpoints for GP 0.8.1.
 //!
 //! Hex strings may be bare (PolkaJam's export format) or prefixed with `0x`.
 //! Full genesis state is accepted; only C(4), C(6), C(8), and C(11) are decoded.

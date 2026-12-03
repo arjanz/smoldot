@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later WITH Classpath-exception-2.0
 
-//! Verification-only cryptographic primitives for Gray Paper 0.8.0.
+//! Verification-only cryptographic primitives for Gray Paper 0.8.1.
 //!
 //! Context construction and author/slot authorization belong to the caller. This
-//! module verifies single-signer IETF VRFs, not ring VRFs or header consensus.
+//! module verifies single-signer Thin VRFs, not ring VRFs or header consensus.
 
 use ark_vrf::{
-    ietf::Verifier as _,
     reexports::ark_serialize::{CanonicalDeserialize, CanonicalSerialize},
     suites::bandersnatch,
 };
@@ -23,7 +22,7 @@ pub fn blake2b_256(data: &[u8]) -> [u8; 32] {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VrfOutput(pub [u8; 32]);
 
-/// An invalid encoding, input, or IETF VRF proof.
+/// An invalid encoding, input, or Thin VRF proof.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VrfError {
     /// Noncanonical encoding, invalid curve point/subgroup, or identity key/output.
@@ -46,7 +45,7 @@ impl core::fmt::Display for VrfError {
 
 impl core::error::Error for VrfError {}
 
-/// Verifies a Bandersnatch IETF VRF and returns its authenticated output hash.
+/// Verifies a Bandersnatch Thin VRF and returns its authenticated output hash.
 ///
 /// `context` is the full VRF input, including its JAM domain separator; `aux`
 /// is the additional signed data (unsigned header for a seal, empty for entropy).
@@ -60,26 +59,19 @@ pub fn bandersnatch_vrf_verify(
 ) -> Result<VrfOutput, VrfError> {
     let public: bandersnatch::Public = decode_canonical::<_, 32>(public)?;
     let output: bandersnatch::Output = decode_canonical::<_, 32>(&signature[..32])?;
-    let proof: bandersnatch::IetfProof = decode_canonical::<_, 64>(&signature[32..])?;
-    if public.0.is_zero() || output.0.is_zero() {
-        return Err(VrfError::InvalidEncoding);
-    }
-    let input = bandersnatch::Input::new(context).ok_or(VrfError::InvalidInput)?;
+    let proof: bandersnatch::ThinProof = decode_canonical::<_, 64>(&signature[32..])?;
+    let input = bandersnatch::Input::new(context).map_err(|_| VrfError::InvalidInput)?;
     public
-        .verify(input, output, aux, &proof)
+        .verify_thin(bandersnatch::VrfIo { input, output }, aux, &proof)
         .map_err(|_| VrfError::VerificationFailed)?;
-    let hash = output.hash();
-    let mut bytes = [0; 32];
-    bytes.copy_from_slice(&hash[..32]);
-    Ok(VrfOutput(bytes))
+    Ok(VrfOutput(output.hash::<32>()))
 }
 
 fn decode_canonical<T: CanonicalDeserialize + CanonicalSerialize, const N: usize>(
     bytes: &[u8],
 ) -> Result<T, VrfError> {
     let value = T::deserialize_compressed(bytes).map_err(|_| VrfError::InvalidEncoding)?;
-    // ark-vrf 0.2.2 reduces the challenge modulo the scalar field on decode.
-    // Round-tripping also rejects any noncanonical compressed-point sign bits.
+    // Require canonical points and scalars even if the crate accepts aliases.
     let mut encoded = [0; N];
     value
         .serialize_compressed(encoded.as_mut_slice())
@@ -90,26 +82,15 @@ fn decode_canonical<T: CanonicalDeserialize + CanonicalSerialize, const N: usize
     Ok(value)
 }
 
-/// Verifies Ed25519 with canonical RFC8032 point encodings and Zebra's
-/// cofactored verification equation, as permitted by RFC8032 section 5.1.7.
+/// Verifies Ed25519 using ZIP-215, as required by Gray Paper section 3.8.2.
+/// GRANDPA separately excludes small-order authority keys from voting.
 pub fn ed25519_verify(public: &[u8; 32], message: &[u8], signature: &[u8; 64]) -> bool {
-    let mut r = [0; 32];
-    r.copy_from_slice(&signature[..32]);
-    if !ed25519_point_is_canonical(public) || !ed25519_point_is_canonical(&r) {
-        return false;
-    }
     let Ok(public) = ed25519_zebra::VerificationKey::try_from(*public) else {
         return false;
     };
     public
         .verify(&ed25519_zebra::Signature::from(*signature), message)
         .is_ok()
-}
-
-fn ed25519_point_is_canonical(bytes: &[u8; 32]) -> bool {
-    curve25519_dalek::edwards::CompressedEdwardsY(*bytes)
-        .decompress()
-        .is_some_and(|point| point.compress().as_bytes() == bytes)
 }
 
 #[cfg(test)]

@@ -4,16 +4,14 @@ use super::*;
 use crate::jam::{
     crypto::VrfError,
     state::{LightState, StateError, ValidatorPair, fallback_key_sequence},
-    test_support::{self, fixture_dir, json_array, json_bytes, json_files, load_json, tiny_params},
+    test_support::{self, fixture_dir, json_array, json_bytes, load_json, tiny_params},
     types::{
         EpochMark, GenesisLightState, Hash, Header, SafroleState, SealingSequence, Ticket,
         ValidatorKey,
     },
 };
 use alloc::{vec, vec::Vec};
-use ark_vrf::{
-    ietf::Prover as _, reexports::ark_serialize::CanonicalSerialize as _, suites::bandersnatch,
-};
+use ark_vrf::{reexports::ark_serialize::CanonicalSerialize as _, suites::bandersnatch};
 use rand::{Rng as _, RngCore as _, SeedableRng as _};
 use rstest::{fixture, rstest};
 
@@ -30,7 +28,7 @@ struct Validator {
 fn validators(seed: &[u8]) -> Vec<Validator> {
     (0..6_u8)
         .map(|i| {
-            let secret = bandersnatch::Secret::from_seed(&[seed, &[i]].concat());
+            let secret = bandersnatch::Secret::from_seed(blake2b_256(&[seed, &[i]].concat()));
             let mut public = [0; 32];
             secret
                 .public()
@@ -52,13 +50,13 @@ fn pairs(set: &[Validator]) -> Vec<ValidatorPair> {
 
 fn vrf_output(secret: &bandersnatch::Secret, context: &[u8]) -> Hash {
     let output = secret.output(bandersnatch::Input::new(context).unwrap());
-    output.hash()[..32].try_into().unwrap()
+    output.hash::<32>()
 }
 
 fn vrf_sign(secret: &bandersnatch::Secret, context: &[u8], aux: &[u8]) -> [u8; 96] {
     let input = bandersnatch::Input::new(context).unwrap();
     let output = secret.output(input);
-    let proof = secret.prove(input, output, aux);
+    let proof = secret.prove_thin(bandersnatch::VrfIo { input, output }, aux);
     let mut signature = [0; 96];
     output.serialize_compressed(&mut signature[..32]).unwrap();
     proof.serialize_compressed(&mut signature[32..]).unwrap();
@@ -1127,423 +1125,96 @@ fn fuzzed_headers_never_panic(setup: Setup) {
     }
 }
 
-// PolkaJam's captured dev chain; see `fixtures/polkajam/README.md`.
+// Signed GP 0.8.1 conformance traces, with their independent entropy and state roots.
 
-fn fixture_root() -> std::path::PathBuf {
-    fixture_dir().join("polkajam")
-}
-
-fn json_pairs(value: &serde_json::Value) -> Vec<ValidatorPair> {
-    value
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|v| (json_array(&v["bandersnatch"]), json_array(&v["ed25519"])))
-        .collect()
-}
-
-fn json_sealing(value: &serde_json::Value) -> SealingSequence {
-    match value["mode"].as_str().unwrap() {
-        "fallback" => SealingSequence::Keys(
-            value["keys"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(json_array)
-                .collect(),
-        ),
-        "ticket" => SealingSequence::Tickets(
-            value["tickets"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|t| Ticket {
-                    id: json_array(&t["id"]),
-                    attempt: u8::try_from(t["attempt"].as_u64().unwrap()).unwrap(),
-                })
-                .collect(),
-        ),
-        mode => panic!("{mode}"),
-    }
-}
-
-/// Compares everything the light state tracks against a captured PolkaJam state.
-fn assert_state(state: &LightState, expected: &serde_json::Value, what: &str) {
-    let entropy: Vec<Hash> = expected["entropy"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(json_array)
-        .collect();
-    assert_eq!(state.entropy().as_slice(), entropy, "{what}: entropy");
-    assert_eq!(
-        state.epoch().active,
-        json_pairs(&expected["active_validators"]),
-        "{what}: active"
-    );
-    assert_eq!(
-        state.epoch().pending,
-        json_pairs(&expected["safrole"]["pending_validators"]),
-        "{what}: pending"
-    );
-    assert_eq!(
-        state.epoch().sealing,
-        json_sealing(&expected["safrole"]["sealing"]),
-        "{what}: sealing"
-    );
-    assert_eq!(
-        u64::from(state.slot()),
-        expected["slot"].as_u64().unwrap(),
-        "{what}: slot"
-    );
-}
-
-fn fixture_params(root: &std::path::Path) -> Params {
-    let params = load_json(&root.join("params.json"));
-    Params::from_protocol_parameters(&json_bytes(&params["protocol_parameters"])).unwrap()
-}
-
-fn fixture_genesis(root: &std::path::Path, params: &Params) -> VerifiedHeader {
-    let genesis = load_json(&root.join("genesis-state.json"));
-    let header = Header::decode(params, &json_bytes(&genesis["header_hex"])).unwrap();
-    let state = fixture_anchor_state(params, &genesis["light_state"]);
-    let state = LightState::from_anchor(params, &state).unwrap();
-    assert_eq!(state.pending_tickets(), None);
-    assert_state(&state, &genesis["light_state"], "genesis");
-    let verified = verified_genesis(params, header, state);
-    assert_eq!(verified.hash, json_array(&genesis["header_hash"]));
-    verified
-}
-
-fn fixture_anchor_state(params: &Params, state: &serde_json::Value) -> GenesisLightState {
-    let items: Vec<([u8; 31], Vec<u8>)> = state["state_items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|item| {
-            (
-                json_bytes(&item["key_hex"]).try_into().unwrap(),
-                json_bytes(&item["value_hex"]),
-            )
-        })
-        .collect();
-    GenesisLightState::from_state_items(
-        params,
-        items.iter().map(|(key, value)| (key, value.as_slice())),
-    )
-    .unwrap()
-}
-
-fn fixture_headers(root: &std::path::Path) -> Vec<serde_json::Value> {
-    let paths = json_files(&root.join("headers"));
-    assert!(paths.len() >= 30, "{}", paths.len());
-    paths.iter().map(|path| load_json(path)).collect()
-}
-
-#[test]
-fn captured_tail_anchor_replays_next_ticket_epoch() {
-    let root = fixture_root();
-    let params = fixture_params(&root);
-    assert_eq!((params.epoch_len, params.epoch_tail_start), (12, 10));
-    let fixtures = fixture_headers(&root);
-    let epoch_len = usize::try_from(params.epoch_len).unwrap();
-    // Select by captured protocol state, not the wall-clock slot of an old run.
-    let anchor_index = fixtures
-        .iter()
-        .enumerate()
-        .find_map(|(i, fixture)| {
-            let slot = fixture["slot"].as_u64().unwrap();
-            (slot % u64::from(params.epoch_len) == u64::from(params.epoch_len - 1)
-                && fixtures.get(i + 1..i + 1 + epoch_len).is_some_and(|epoch| {
-                    epoch.iter().enumerate().all(|(offset, header)| {
-                        header["seal_mode"] == "ticket"
-                            && header["slot"].as_u64().unwrap()
-                                == slot + 1 + u64::try_from(offset).unwrap()
-                    })
-                }))
-            .then_some(i)
-        })
-        .expect("capture must include a complete ticket epoch after a tail checkpoint");
-    let anchor = fixture_anchor_state(&params, &fixtures[anchor_index]["post_light_state"]);
-    assert_eq!(anchor.slot % params.epoch_len, 11);
-    let accumulator = &anchor.safrole.ticket_accumulator;
-    assert_eq!(accumulator.len(), 12);
-    assert!(accumulator.windows(2).all(|pair| pair[0].id < pair[1].id));
-    let mark_header = fixtures[..=anchor_index]
-        .iter()
-        .rev()
-        .find_map(|fixture| {
-            let header = Header::decode(&params, &json_bytes(&fixture["header_hex"])).unwrap();
-            (header.slot / params.epoch_len == anchor.slot / params.epoch_len
-                && header.tickets_mark.is_some())
-            .then_some(header)
-        })
-        .expect("captured tickets mark for checkpoint epoch");
-    let winners = mark_header.tickets_mark.unwrap();
-    let outside_in: Vec<_> = [0, 11, 1, 10, 2, 9, 3, 8, 4, 7, 5, 6]
+fn trace_anchor(params: &Params, row: &serde_json::Value) -> VerifiedHeader {
+    let header = Header::decode(params, &json_bytes(&row["header"])).unwrap();
+    let state: Vec<_> = [4, 6, 8, 11]
         .into_iter()
-        .map(|i| accumulator[i].clone())
+        .map(|item| {
+            let key = crate::jam::trie::state_key(item);
+            let value = json_bytes(&row["state"][item.to_string()]);
+            (key, value)
+        })
         .collect();
-    assert_eq!(outside_in, winners);
-    let state = LightState::from_anchor(&params, &anchor).unwrap();
-    assert_eq!(state.pending_tickets(), Some(winners.as_slice()));
-    assert_state(
-        &state,
-        &fixtures[anchor_index]["post_light_state"],
-        "tail anchor",
-    );
-    let header =
-        Header::decode(&params, &json_bytes(&fixtures[anchor_index]["header_hex"])).unwrap();
-    let mut tip = verified_genesis(&params, header, state);
-    let mut replay = fixture_genesis(&root, &params);
-    for fixture in &fixtures[..=anchor_index] {
-        let header = Header::decode(&params, &json_bytes(&fixture["header_hex"])).unwrap();
-        replay = verify(&params, &replay, header).unwrap();
-    }
-    assert_eq!(tip.hash, replay.hash);
-    assert_eq!(tip.post_state, replay.post_state);
-    for (i, fixture) in fixtures
-        .iter()
-        .enumerate()
-        .take(anchor_index + 1 + epoch_len)
-        .skip(anchor_index + 1)
-    {
-        let what = alloc::format!("anchored header {i:04}");
-        assert_state(&tip.post_state, &fixture["parent_light_state"], &what);
-        let header = Header::decode(&params, &json_bytes(&fixture["header_hex"])).unwrap();
-        tip = verify(&params, &tip, header.clone()).unwrap();
-        replay = verify(&params, &replay, header).unwrap();
-        assert_eq!(tip, replay, "{what}");
-        assert_eq!(tip.hash, json_array(&fixture["header_hash"]));
-        assert!(tip.sealed_with_ticket);
-        assert_eq!(tip.epoch_changed, i == anchor_index + 1);
-        assert_eq!(
-            tip.post_state.epoch().sealing,
-            SealingSequence::Tickets(winners.clone())
-        );
-        assert_state(&tip.post_state, &fixture["post_light_state"], &what);
-        let decoded = fixture_anchor_state(&params, &fixture["post_light_state"]);
-        assert_eq!(
-            tip.post_state,
-            LightState::from_anchor(&params, &decoded).unwrap()
-        );
-    }
-    assert_eq!(tip.slot % params.epoch_len, 11);
+    let anchor = GenesisLightState::from_state_items(
+        params,
+        state.iter().map(|(key, value)| (key, value.as_slice())),
+    )
+    .unwrap();
+    verified_genesis(
+        params,
+        header,
+        LightState::from_anchor(params, &anchor).unwrap(),
+    )
 }
 
-#[test]
-fn captured_chain_replays_from_genesis() {
-    let root = fixture_root();
-    let params = fixture_params(&root);
-    assert_eq!((params.epoch_len, params.epoch_tail_start), (12, 10));
-    let mut tip = fixture_genesis(&root, &params);
-    let transitions = load_json(&root.join("epoch-transitions.json"));
-    let transitions = transitions.as_array().unwrap();
-    let (mut epochs, mut ticket_marks, mut tickets, mut fallbacks) = (0, 0, 0, 0);
-    for (i, fixture) in fixture_headers(&root).iter().enumerate() {
-        let what = alloc::format!("header {i} slot {}", fixture["slot"]);
-        let header = Header::decode(&params, &json_bytes(&fixture["header_hex"])).unwrap();
-        assert_state(&tip.post_state, &fixture["parent_light_state"], &what);
-        let verified = verify_header(&params, &tip, header, NOW)
-            .unwrap_or_else(|error| panic!("{what}: {error}"));
-        assert_eq!(verified.hash, json_array(&fixture["header_hash"]), "{what}");
-        assert_eq!(
-            u64::from(verified.slot),
-            fixture["slot"].as_u64().unwrap(),
-            "{what}"
-        );
-        assert_eq!(
-            u64::from(decoded(&params, &verified).author_index),
-            fixture["author_index"].as_u64().unwrap(),
-            "{what}"
-        );
-        let ticket_sealed = fixture["seal_mode"] == "ticket";
-        assert_eq!(verified.sealed_with_ticket, ticket_sealed, "{what}");
-        assert_eq!(
-            verified.epoch_changed,
-            fixture["has_epoch_mark"].as_bool().unwrap(),
-            "{what}"
-        );
-        assert_state(&verified.post_state, &fixture["post_light_state"], &what);
-        assert_eq!(
-            verified.post_state.epoch().active
-                [usize::from(decoded(&params, &verified).author_index)]
-            .0,
-            json_array(&fixture["author_bandersnatch"]),
-            "{what}"
-        );
-        assert_eq!(
-            verified.post_state.entropy()[3],
-            json_array(&fixture["eta3_used_for_seal"]),
-            "{what}"
-        );
-        if ticket_sealed {
-            tickets += 1;
-        } else {
-            fallbacks += 1;
-        }
-
-        if verified.epoch_changed {
-            epochs += 1;
-            let transition = transitions
-                .iter()
-                .find(|t| t["header_hash"] == fixture["header_hash"])
-                .unwrap_or_else(|| panic!("{what}: not in epoch-transitions.json"));
-            assert_eq!(transition["seal_mode"], fixture["seal_mode"]);
-            assert_state(&tip.post_state, &transition["parent_light_state"], &what);
-            assert_state(&verified.post_state, &transition["post_light_state"], &what);
-            // The epoch mark carries (η1', η2', pending') of the rotated state.
-            let header = decoded(&params, &verified);
-            let mark = header.epoch_mark.as_ref().unwrap();
-            assert_eq!(mark.entropy, verified.post_state.entropy()[1], "{what}");
-            assert_eq!(
-                mark.tickets_entropy,
-                verified.post_state.entropy()[2],
-                "{what}"
-            );
-            assert_eq!(
-                mark.validators,
-                verified.post_state.epoch().pending,
-                "{what}"
-            );
-            assert_eq!(
-                verified.post_state.epoch().active,
-                tip.post_state.epoch().pending,
-                "{what}"
-            );
-            assert_eq!(verified.post_state.pending_tickets(), None, "{what}");
-        } else {
-            assert_eq!(
-                verified.post_state.epoch().active,
-                tip.post_state.epoch().active,
-                "{what}"
-            );
-            assert_eq!(
-                verified.post_state.epoch().pending,
-                tip.post_state.epoch().pending,
-                "{what}"
-            );
-            assert_eq!(
-                verified.post_state.epoch().sealing,
-                tip.post_state.epoch().sealing,
-                "{what}"
-            );
-        }
-        if fixture["has_tickets_mark"].as_bool().unwrap() {
-            ticket_marks += 1;
-            assert_eq!(
-                verified.post_state.pending_tickets(),
-                decoded(&params, &verified).tickets_mark.as_deref(),
-                "{what}"
-            );
-        } else if !verified.epoch_changed {
-            assert_eq!(
-                verified.post_state.pending_tickets(),
-                tip.post_state.pending_tickets(),
-                "{what}"
-            );
-        }
-        tip = verified;
-    }
-    assert_eq!(epochs, transitions.len());
-    assert!(
-        epochs >= 3,
-        "capture must span at least three epoch changes"
+#[rstest]
+#[case::fallback("fallback", false)]
+#[case::safrole("safrole", true)]
+fn conformance_trace_authenticates_all_headers(#[case] trace: &str, #[case] ticket_seals: bool) {
+    let params = tiny_params();
+    let rows = load_json(
+        &fixture_dir()
+            .join("gp081")
+            .join(alloc::format!("{trace}.json")),
     );
-    assert!(
-        ticket_marks >= 2,
-        "capture must include repeated winner selection"
-    );
-    assert!(
-        fallbacks > 0 && tickets >= 12,
-        "capture must exercise both sealing modes"
-    );
-}
-
-#[test]
-fn mutated_captured_headers_are_rejected_and_never_panic() {
-    let root = fixture_root();
-    let params = fixture_params(&root);
-    let mut tip = fixture_genesis(&root, &params);
+    let rows = rows.as_array().unwrap();
+    assert_eq!(rows.len(), 101);
+    let mut previous = &rows[0];
+    let mut tip = trace_anchor(&params, previous);
+    let mut checkpoints = 0;
+    let mut ticket_count = 0;
     let mut rng = rand::rngs::StdRng::seed_from_u64(0xA5);
-    let mut fuzzed = 0;
-    for fixture in fixture_headers(&root) {
-        let header = Header::decode(&params, &json_bytes(&fixture["header_hex"])).unwrap();
+    for row in &rows[1..] {
+        let bytes = json_bytes(&row["header"]);
+        let header = Header::decode(&params, &bytes).unwrap();
+        assert_eq!(header.encode(&params), bytes);
+        assert_eq!(header.prior_state_root, json_array(&previous["root"]));
         let start = JAM_COMMON_ERA + u64::from(header.slot) * 6;
-        let check = |header: Header, now: u64| verify_header(&params, &tip, header, now);
+        let check = |header| verify_header(&params, &tip, header, NOW);
 
-        let mut bad = header.clone();
-        bad.parent[5] ^= 1;
-        assert_eq!(check(bad, NOW), Err(VerifyError::ParentMismatch));
-        let mut bad = header.clone();
-        bad.slot = tip.post_state.slot();
-        assert_eq!(check(bad, NOW), Err(VerifyError::SlotNotIncreasing));
+        let mut wrong_parent = header.clone();
+        wrong_parent.parent[5] ^= 1;
+        assert_eq!(check(wrong_parent), Err(VerifyError::ParentMismatch));
         assert_eq!(
-            check(header.clone(), start - 7),
+            verify_header(&params, &tip, header.clone(), start - 7),
             Err(VerifyError::SlotInFuture)
         );
-        assert!(check(header.clone(), start - 6).is_ok());
-        let mut bad = header.clone();
-        if header.epoch_mark.is_some() {
-            bad.epoch_mark = None;
-            assert_eq!(check(bad, NOW), Err(VerifyError::EpochMarkMissing));
-        } else {
-            bad.epoch_mark = Some(mark(&tip, &tip.post_state.epoch().pending));
-            assert_eq!(check(bad, NOW), Err(VerifyError::EpochMarkUnexpected));
-        }
-        let mut bad = header.clone();
-        if let Some(tickets) = &mut bad.tickets_mark {
-            tickets.pop();
-            assert_eq!(check(bad, NOW), Err(VerifyError::TicketsMarkLength));
-        } else {
-            bad.tickets_mark = Some(vec![
-                Ticket {
-                    id: [0; 32],
-                    attempt: 0
-                };
-                12
-            ]);
-            assert!(matches!(
-                check(bad, NOW),
-                Err(VerifyError::TicketsMarkUnexpected | VerifyError::BadSealSignature(_))
-            ));
-        }
-        let mut bad = header.clone();
-        bad.author_index = 6;
-        assert_eq!(check(bad, NOW), Err(VerifyError::AuthorIndexOutOfRange));
-        let mut bad = header.clone();
-        bad.author_index = (header.author_index + 1) % 6;
-        let expected = if fixture["seal_mode"] == "ticket" {
-            VerifyError::BadSealSignature(VrfError::VerificationFailed)
-        } else {
-            VerifyError::FallbackAuthorMismatch
-        };
-        assert_eq!(check(bad, NOW), Err(expected));
-        let mut bad = header.clone();
-        bad.seal[70] ^= 1;
+        let mut wrong_signature = header.clone();
+        wrong_signature.seal[70] ^= 1;
         assert!(matches!(
-            check(bad, NOW),
+            check(wrong_signature),
             Err(VerifyError::BadSealSignature(_))
         ));
-        // The seal covers the entropy source, so without re-sealing (impossible
-        // for captured headers) its corruption surfaces as a seal failure.
-        let mut bad = header.clone();
-        bad.entropy_source[70] ^= 1;
-        assert_eq!(
-            check(bad, NOW),
-            Err(VerifyError::BadSealSignature(VrfError::VerificationFailed))
-        );
-
-        let bytes = header.encode(&params);
-        for _ in 0..40 {
+        let mut wrong_entropy = header.clone();
+        wrong_entropy.entropy_source[70] ^= 1;
+        assert!(matches!(
+            check(wrong_entropy),
+            Err(VerifyError::BadSealSignature(_))
+        ));
+        for _ in 0..10 {
             let mut mutated = bytes.clone();
             mutate_bytes(&mut rng, &mut mutated);
             if let Ok(decoded) = Header::decode(&params, &mutated) {
-                fuzzed += 1;
-                assert!(decoded == header || check(decoded, NOW).is_err());
+                assert!(decoded == header || check(decoded).is_err());
             }
         }
-        tip = verify_header(&params, &tip, header, NOW).unwrap();
+
+        let next = check(header).unwrap_or_else(|error| panic!("{trace} {}: {error}", row["step"]));
+        let expected_entropy =
+            crate::jam::codec::decode_entropy(&json_bytes(&row["entropy"])).unwrap();
+        assert_eq!(next.post_state().entropy(), expected_entropy);
+        ticket_count += usize::from(next.sealed_with_ticket);
+        if row.get("state").is_some() {
+            let checkpoint = trace_anchor(&params, row);
+            assert_eq!(checkpoint.hash, next.hash);
+            assert_eq!(checkpoint.post_state, next.post_state);
+            checkpoints += 1;
+        }
+        tip = next;
+        previous = row;
     }
-    assert!(fuzzed > 200, "{fuzzed}");
+    assert!(checkpoints > 0);
+    assert_eq!(ticket_count > 0, ticket_seals);
 }

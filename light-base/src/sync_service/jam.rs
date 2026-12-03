@@ -6,11 +6,10 @@
 //! read from `C(8)`.
 //!
 //! Memory is bounded: the header tree and its rebuild copy share [`TREE_BYTES`]
-//! and hold at most 4096 headers, a response is at most [`FRAME_BYTES`] and a
-//! warp response [`WARP_BYTES`], each connection keeps at most [`REPAIR_LIMIT`]
-//! repair headers and as many announcements, and at most [`MAX_SUBSCRIBERS`]
-//! subscriber queues hold at most 1 MiB each. A block larger than
-//! [`FRAME_BYTES`] cannot be fetched, which stalls sync at it.
+//! and hold at most 4096 headers. CE128 block responses use [`BLOCK_FRAME_BYTES`],
+//! ordinary responses use [`FRAME_BYTES`] and warp responses use [`WARP_BYTES`].
+//! Each connection keeps at most [`REPAIR_LIMIT`] repair headers and as many
+//! announcements. At most [`MAX_SUBSCRIBERS`] subscriber queues hold 1 MiB each.
 
 use super::{BlockNotification, Notification, SubscribeAll};
 use crate::{
@@ -36,6 +35,7 @@ use smoldot::jam::{
 
 const TREE_BYTES: usize = 16 * 1024 * 1024;
 const FRAME_BYTES: usize = 1024 * 1024;
+const BLOCK_FRAME_BYTES: usize = 64 * 1024 * 1024;
 const WARP_BYTES: usize = 8 * 1024 * 1024;
 const REPAIR_LIMIT: usize = 8;
 const MAX_SUBSCRIBERS: usize = 8;

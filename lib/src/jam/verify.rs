@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later WITH Classpath-exception-2.0
 
-//! Authenticated-header verification for JAM (Gray Paper 0.8.0).
+//! Authenticated-header verification for JAM (Gray Paper 0.8.1).
 //!
 //! A header is *authenticated* when it extends a verified parent, its slot is
 //! plausible, its author is a validator of the epoch and holds the sealing key or

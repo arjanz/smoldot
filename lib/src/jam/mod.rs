@@ -1,3 +1,6 @@
+/// Gray Paper protocol authenticated by this JAM engine.
+pub const PROTOCOL_VERSION: &str = "0.8.1";
+
 pub mod chain_spec;
 pub mod codec;
 pub mod crypto;

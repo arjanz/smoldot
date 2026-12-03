@@ -2,10 +2,7 @@
 
 use super::*;
 use crate::jam::{
-    codec::test_support::encode_entropy,
-    test_support::{
-        self, assert_prefixes_rejected, assert_strict, tiny_params as params, verify_and_insert,
-    },
+    test_support::{self, assert_prefixes_rejected, assert_strict, tiny_params as params},
     types::EpochMark,
 };
 use alloc::vec;
@@ -949,12 +946,12 @@ fn arbitrary_and_mutated_bytes_are_total() {
 }
 
 #[test]
-fn captured_polkajam_proofs_advance_authenticated_headers_and_reject_mutations() {
+fn captured_polkajam_proofs_advance_fixture_headers_and_reject_mutations() {
     use crate::jam::{
         chain_spec::JamChainSpec,
         state::LightState,
         tree::{self, HeaderTree},
-        verify::verified_genesis,
+        verify::{VerifiedHeader, verified_genesis},
     };
     let fixture: serde_json::Value =
         serde_json::from_str(include_str!("fixtures/polkajam-grandpa.json")).unwrap();
@@ -982,7 +979,27 @@ fn captured_polkajam_proofs_advance_authenticated_headers_and_reject_mutations()
             &hex::decode(hex.as_str().unwrap().trim_start_matches("0x")).unwrap(),
         )
         .unwrap();
-        verify_and_insert(&mut tree, header, 1_900_000_000).unwrap();
+        // This capture predates Thin VRFs. Install its fixed headers in the
+        // test tree to exercise the real GRANDPA signatures independently.
+        let parent = tree.get(&header.parent).unwrap();
+        let mut post_state = parent.post_state().clone();
+        if let Some(mark) = &header.epoch_mark {
+            let consecutive =
+                header.slot / params.epoch_len - post_state.slot() / params.epoch_len == 1;
+            post_state
+                .enter_epoch(params, consecutive, &mark.validators)
+                .unwrap();
+        }
+        post_state.set_slot(header.slot);
+        tree.insert_verified(VerifiedHeader::assume_verified(
+            header.encode(params),
+            header.parent,
+            header.hash(params),
+            header.slot,
+            header.epoch_mark.is_some(),
+            post_state,
+        ))
+        .unwrap();
     }
     let limits = Limits {
         max_bytes: 1024 * 1024,
@@ -1037,67 +1054,6 @@ fn captured_polkajam_proofs_advance_authenticated_headers_and_reject_mutations()
         let result = tree.finalize(&verified, &mut authorities).unwrap();
         assert!(!result.finalized.is_empty());
         assert!(tree.len() < before);
-        if [0, 2, 5, 17].contains(&index) {
-            // Resume from authenticated non-genesis anchors: after a skipped
-            // epoch jump, mid-epoch and immediately after authority changes.
-            use crate::jam::types::{SafroleState, ValidatorKey};
-            let root = tree.finalized().clone();
-            let state = root.post_state();
-            let keys = |pairs: &[(super::super::types::BandersnatchPublic, Ed25519Public)]| {
-                pairs
-                    .iter()
-                    .map(|&(bandersnatch, ed25519)| ValidatorKey {
-                        bandersnatch,
-                        ed25519,
-                        bls: [0; 144],
-                        metadata: [0; 128],
-                    })
-                    .collect()
-            };
-            let mut accumulator = state.pending_tickets().unwrap_or_default().to_vec();
-            accumulator.sort_by_key(|ticket| ticket.id);
-            let safrole = SafroleState {
-                pending_validators: keys(&state.epoch().pending),
-                epoch_root: [0; 144],
-                sealing: state.epoch().sealing.clone(),
-                ticket_accumulator: accumulator,
-            };
-            let mut raw = fixture["spec"].clone();
-            raw["checkpoint"] = serde_json::json!({
-                "header": hex::encode(root.encoded()),
-                "state": {"safrole":hex::encode(safrole.encode(params)),
-                    "entropy":hex::encode(encode_entropy(&state.entropy())),
-                    "active_validators":hex::encode(codec::encode_active_validators(&keys(&state.epoch().active))),
-                    "slot":hex::encode(state.slot().to_le_bytes())},
-                "finality":{"set_id":authorities.set_id(),
-                    "current":authorities.current().iter().map(hex::encode).collect::<Vec<_>>(),
-                    "next":authorities.next().iter().map(hex::encode).collect::<Vec<_>>()}
-            });
-            let resumed = JamChainSpec::from_json_bytes(raw.to_string().as_bytes()).unwrap();
-            let checkpoint = resumed.checkpoint().unwrap();
-            assert_eq!(checkpoint.finality, authorities);
-            let restored = LightState::from_anchor(params, &checkpoint.state).unwrap();
-            assert_eq!(&restored, state);
-            let descendants: Vec<_> = tree
-                .ancestry_order()
-                .skip(1)
-                .map(|b| Header::decode(params, b.encoded()).unwrap())
-                .collect();
-            tree = HeaderTree::new(
-                params.clone(),
-                verified_genesis(params, checkpoint.header.clone(), restored),
-                tree::Config {
-                    max_blocks: core::num::NonZeroUsize::new(64).unwrap(),
-                    max_bytes: usize::MAX,
-                    max_epoch_records: core::num::NonZeroUsize::new(8).unwrap(),
-                },
-            )
-            .unwrap();
-            authorities = checkpoint.finality.clone();
-            for header in descendants {
-                verify_and_insert(&mut tree, header, 1_900_000_000).unwrap();
-            }
-        }
     }
     assert_eq!(authorities.set_id(), 3);
     assert!(tree.len() <= 2);

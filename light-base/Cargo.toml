@@ -69,7 +69,7 @@ wasmtime = ["smoldot/wasmtime"]
 [dev-dependencies]
 wtransport = { version = "=0.7.2", default-features = false, features = ["ring", "quinn", "self-signed"] }
 # Tests only: seals synthetic JAM headers.
-ark-vrf = { version = "=0.2.2", default-features = false, features = ["bandersnatch"] }
+ark-vrf = { version = "=0.6.2", default-features = false, features = ["bandersnatch"] }
 # Tests only: signs synthetic GRANDPA votes.
 ed25519-zebra = { version = "4.1.0", default-features = false }
 env_logger = "0.11.4"

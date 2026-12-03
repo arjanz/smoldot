@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later WITH Classpath-exception-2.0
 
-//! JAM Gray Paper 0.8.0 headers, network messages, and genesis light state.
+//! JAM Gray Paper 0.8.1 headers, network messages, and genesis light state.
 
 use alloc::vec::Vec;
 

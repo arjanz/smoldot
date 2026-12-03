@@ -386,7 +386,7 @@ fn subtree(
     }
 }
 
-/// GP 0.8.0 Appendix D: commit a complete, ordered state map.
+/// GP 0.8.1 Appendix D: commit a complete, ordered state map.
 /// The caller supplies trusted genesis data; this does not authenticate it.
 pub fn state_root(entries: &[(StateKey, Vec<u8>)]) -> Result<Hash, ProofError> {
     if entries.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
