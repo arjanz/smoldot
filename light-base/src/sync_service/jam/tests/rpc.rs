@@ -411,6 +411,7 @@ fn jam_rpc_answers_its_methods_and_nothing_else() {
             "jam_parameters",
             "jam_block",
             "jam_peerAnnouncedBlocks",
+            "jam_peerAnnouncedHistory",
             "jam_parent",
             "jam_header",
             "jam_verificationContext",

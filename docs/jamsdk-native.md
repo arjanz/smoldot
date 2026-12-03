@@ -64,6 +64,7 @@ remain available for header events.
 | `jam_parameters` | `[]` | JIP-2 `V1` parameter object from the trusted spec and tracked validator dimensions |
 | `jam_block` | `["best" / "finalized" / hash]` | `{header_hash, slot}` |
 | `jam_peerAnnouncedBlocks` | `[limit]`, integer from 1 through 64 | `{header_hash, parent_hash, slot, verification: "peer_announced"}` array ordered by descending slot |
+| `jam_peerAnnouncedHistory` | `[header_hash, limit]`, integer limit from 1 through 64 | Peer-announced descriptors from a descending CE 128 response at the requested hash |
 | `jam_parent` | `[hash]` | Parent block descriptor, if retained |
 | `jam_header` | `[hash]` | Canonical JAM header bytes in hex |
 | `jam_verificationContext` | `[hash, allow_provisional]` | `{genesis_hash, header_hash, state_root, level}` |
@@ -73,9 +74,18 @@ remain available for header events.
 `jam_peerAnnouncedBlocks` reports a bounded snapshot of UP 0 handshake claims
 and block announcements from current pinned connections. The cache for a
 connection is discarded when it ends. `parent_hash` is `null` when the peer
-only supplied a hash and slot. The `peer_announced` label describes the source;
-these observations supply no chain verification, global best selection or state
-roots and cannot populate the verified header or state APIs.
+only supplied a hash and slot. These observations supply no chain verification,
+global best selection or state roots. They stay outside the verified header and
+state APIs.
+
+`jam_peerAnnouncedHistory` requests up to `limit` blocks, including the selected
+UP 0 tip, from an active pinned connection that advertised the hash. It returns
+a nonempty prefix when a peer serves fewer blocks. The response is bounded at
+64 MiB and checked for the exact starting hash, contiguous parent links and
+strictly descending slots. Each row remains `peer_announced` and includes its
+parent hash. A canceled query releases only its own CE 128 request. History
+reports `-32044` when the selected peer or its history is unavailable and
+`-32045` when the response is invalid.
 
 Verification levels are `trusted_anchor`, `finalized`, and `provisional`.
 Queries are bounded by the configured maximum pending count (hard ceiling 64)

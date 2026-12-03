@@ -9,6 +9,7 @@ use super::{
     WARP_BYTES,
     discovery::{Peer, Release, Source},
     log::{End, Opt, Tag, Token, elapsed_ms, event, request_ended},
+    sdk::{PeerHistory, invalid_peer_history, peer_history_unavailable},
     warp::{Warp, warp_step},
 };
 use crate::{
@@ -400,6 +401,8 @@ pub(super) struct Conn<'a, P: PlatformRef> {
     pub(super) repair_ready: bool,
     pub(super) announcements: VecDeque<Header>,
     pub(super) requested: Option<InFlight<P::Instant, BlockRequest>>,
+    /// A caller owns the current CE 128 request; the verified sync cannot consume it.
+    pub(super) history: Option<PeerHistory>,
     pub(super) proof_requested: Option<InFlight<P::Instant, Hash>>,
     pub(super) state_requested: Option<InFlight<P::Instant, ()>>,
     pub(super) advertised: Option<Final>,
@@ -492,6 +495,7 @@ pub(super) async fn drive_connection<P: PlatformRef>(
         repair_ready: false,
         announcements: VecDeque::new(),
         requested: None,
+        history: None,
         proof_requested: None,
         state_requested: None,
         advertised: None,
@@ -582,19 +586,25 @@ impl<P: PlatformRef> Conn<'_, P> {
         {
             self.request_state().await?;
         }
-        if self.handshaken
-            && normal_sync
-            && self.requested.is_none()
-            && !self.repair_ready
-            && self.imports.is_empty()
-        {
-            self.request_blocks().await?;
+        if self.handshaken && normal_sync && self.requested.is_none() {
+            self.request_peer_history().await?;
+            if self.requested.is_none() && !self.repair_ready && self.imports.is_empty() {
+                self.request_blocks().await?;
+            }
         }
         self.wait(pause_imports).await
     }
 
     /// Ends the connection once one of its deadlines has passed.
     async fn check_deadlines(&mut self, now: &P::Instant) -> Result<(), End> {
+        if self
+            .history
+            .as_ref()
+            .is_some_and(|history| history.reply.is_canceled())
+        {
+            self.history = None;
+            self.cancel_history(net::RequestError::Rejected, "cancelled");
+        }
         let read_canceled = self.state_requested.is_some()
             && self
                 .state
@@ -654,6 +664,13 @@ impl<P: PlatformRef> Conn<'_, P> {
             ),
         ];
         if let Some((id, end)) = timed_out.into_iter().find_map(|(id, end)| Some((id?, end))) {
+            if end == End::BlockTimeout
+                && let Some(history) = self.history.take()
+            {
+                self.cancel_history(net::RequestError::Timeout, "timeout");
+                let _ = history.reply.send(Err(peer_history_unavailable()));
+                return Ok(());
+            }
             let _ = self
                 .connection
                 .cancel_request(id, net::RequestError::Timeout);
@@ -674,6 +691,14 @@ impl<P: PlatformRef> Conn<'_, P> {
             return Err(End::StreamTimeout);
         }
         Ok(())
+    }
+
+    fn cancel_history(&mut self, reason: net::RequestError, outcome: &'static str) {
+        if let Some(r) = self.requested.take() {
+            let _ = self.connection.cancel_request(r.id, reason);
+            self.streams.retain(|stream| stream.request != Some(r.id));
+            request_ended!(self, "jam-block-request-ended", r, outcome, error = ?reason);
+        }
     }
 
     /// Reads and writes each stream once and returns the connection's events.
@@ -827,6 +852,12 @@ impl<P: PlatformRef> Conn<'_, P> {
                 || matches!(&progress.event, Some(net::Event::RequestFailed { .. }));
             drop(rw);
             if let Some(event) = progress.event {
+                if matches!(event, net::Event::ProtocolError(_))
+                    && InFlight::holds(&self.requested, request)
+                    && let Some(history) = self.history.take()
+                {
+                    let _ = history.reply.send(Err(invalid_peer_history()));
+                }
                 events.push(event);
             }
             if retired {
@@ -968,12 +999,17 @@ impl<P: PlatformRef> Conn<'_, P> {
                 let Some((kind, _)) = self.opening.take() else {
                     return Err(End::ProtocolError);
                 };
-                if let net::SubstreamKind::Ce129 { request_id } = kind
-                    && !InFlight::holds(&self.state_requested, Some(request_id))
-                {
-                    // Completion of an outbound opening canceled by its owner.
-                    // Dropping only this stream resets it without affecting UP0
-                    // or another request that now owns the shared read slot.
+                let cancelled = match kind {
+                    net::SubstreamKind::Ce128 { request_id } => {
+                        !InFlight::holds(&self.requested, Some(request_id))
+                    }
+                    net::SubstreamKind::Ce129 { request_id } => {
+                        !InFlight::holds(&self.state_requested, Some(request_id))
+                    }
+                    _ => false,
+                };
+                if cancelled {
+                    // A late opening still belongs to the original request ID.
                     return Ok(());
                 }
                 request = match kind {

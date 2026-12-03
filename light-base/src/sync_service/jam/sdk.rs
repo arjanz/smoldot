@@ -18,7 +18,11 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use core::cmp::Reverse;
 use serde_json::{Value, json};
 use smoldot::jam::{
-    chain_spec::JamChainSpec, finality::VerifiedFinality, trie::StateRequest, types::Hash,
+    chain_spec::JamChainSpec,
+    finality::VerifiedFinality,
+    params::Params,
+    trie::StateRequest,
+    types::{Block, BlockRequest, Direction, Hash},
 };
 
 const HISTORY_COUNT: usize = 512;
@@ -33,6 +37,63 @@ struct PeerAnnouncement {
     slot: u32,
 }
 
+impl PeerAnnouncement {
+    fn as_json(&self) -> Value {
+        json!({"header_hash": STANDARD.encode(self.hash),
+            "parent_hash": self.parent.map(|hash| STANDARD.encode(hash)),
+            "slot": self.slot, "verification": "peer_announced"})
+    }
+}
+
+pub(super) struct PeerHistory {
+    peer: usize,
+    tip: PeerAnnouncement,
+    limit: u32,
+    pub(super) reply: futures_channel::oneshot::Sender<Result<Value, SdkError>>,
+}
+
+impl PeerHistory {
+    pub(super) fn block_request(&self) -> BlockRequest {
+        BlockRequest {
+            hash: self.tip.hash,
+            direction: Direction::DescendingInclusive,
+            max_blocks: self.limit,
+        }
+    }
+
+    pub(super) fn complete(self, blocks: Vec<Block>, params: &Params) {
+        let result = (|| {
+            let mut rows = Vec::with_capacity(blocks.len());
+            let mut previous_slot = None;
+            // CE 128 already bound the first hash and every parent link to the request.
+            for Block { header, .. } in blocks {
+                let slot = header.slot;
+                let consistent = previous_slot.map_or_else(
+                    || {
+                        slot == self.tip.slot
+                            && self.tip.parent.is_none_or(|parent| parent == header.parent)
+                    },
+                    |previous| slot < previous,
+                );
+                if !consistent {
+                    return Err(invalid_peer_history());
+                }
+                rows.push(
+                    PeerAnnouncement {
+                        hash: header.hash(params),
+                        parent: Some(header.parent),
+                        slot,
+                    }
+                    .as_json(),
+                );
+                previous_slot = Some(slot);
+            }
+            Ok(Value::Array(rows))
+        })();
+        let _ = self.reply.send(result);
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Record {
     pub hash: Hash,
@@ -43,12 +104,12 @@ pub(super) struct Record {
     pub encoded: Vec<u8>,
 }
 
-#[derive(Clone)]
 pub(super) struct SdkState {
     genesis: Hash,
     pub(super) continuous: bool,
     records: BTreeMap<Hash, Record>,
     peer_announcements: [VecDeque<PeerAnnouncement>; MAX_PEERS],
+    peer_history: Option<PeerHistory>,
 }
 
 impl SdkState {
@@ -60,6 +121,7 @@ impl SdkState {
             continuous: spec.jamsdk_disable_warp(),
             records: BTreeMap::new(),
             peer_announcements: Default::default(),
+            peer_history: None,
         };
         if let Some(root) = spec.genesis_state_root() {
             state.remember(Record {
@@ -94,6 +156,7 @@ impl SdkState {
             continuous: false,
             records: BTreeMap::new(),
             peer_announcements: Default::default(),
+            peer_history: None,
         }
     }
 
@@ -123,6 +186,55 @@ impl SdkState {
 
     pub(super) fn clear_peer_announcements(&mut self, peer: usize) {
         self.peer_announcements[peer].clear();
+        if self
+            .peer_history
+            .as_ref()
+            .is_some_and(|request| request.peer == peer)
+        {
+            self.peer_history = None;
+        }
+    }
+
+    fn start_peer_history(&mut self, hash: Hash, limit: u32) -> Result<QueryResult, SdkError> {
+        let (peer, tip) = self
+            .peer_announcements
+            .iter()
+            .enumerate()
+            .filter_map(|(peer, observations)| {
+                observations
+                    .iter()
+                    .find(|row| row.hash == hash)
+                    .map(|row| (peer, *row))
+            })
+            .max_by_key(|(_, row)| (row.parent.is_some(), row.slot))
+            .ok_or_else(peer_history_unavailable)?;
+        if self
+            .peer_history
+            .as_ref()
+            .is_some_and(|request| !request.reply.is_canceled())
+        {
+            return Err(SdkError {
+                code: -32041,
+                message: "peer-announced history queue busy",
+            });
+        }
+        let (reply, receiver) = futures_channel::oneshot::channel();
+        self.peer_history = Some(PeerHistory {
+            peer,
+            tip,
+            limit,
+            reply,
+        });
+        Ok(QueryResult::PeerHistory(receiver))
+    }
+
+    pub(super) fn take_peer_history(&mut self, peer: usize) -> Option<PeerHistory> {
+        if self.peer_history.as_ref()?.peer != peer {
+            return None;
+        }
+        self.peer_history
+            .take()
+            .filter(|request| !request.reply.is_canceled())
     }
 
     fn peer_announced_blocks(&self, limit: usize) -> Value {
@@ -141,11 +253,7 @@ impl SdkState {
             announcements
                 .iter()
                 .take(limit)
-                .map(|entry| {
-                    json!({"header_hash": STANDARD.encode(entry.hash),
-                        "parent_hash": entry.parent.map(|hash| STANDARD.encode(hash)),
-                        "slot": entry.slot, "verification": "peer_announced"})
-                })
+                .map(PeerAnnouncement::as_json)
                 .collect(),
         )
     }
@@ -194,6 +302,25 @@ fn unavailable() -> SdkError {
         message: "verification unavailable for exact block",
     }
 }
+pub(super) fn peer_history_unavailable() -> SdkError {
+    SdkError {
+        code: -32044,
+        message: "peer-announced history unavailable",
+    }
+}
+pub(super) fn invalid_peer_history() -> SdkError {
+    SdkError {
+        code: -32045,
+        message: "invalid peer-announced history response",
+    }
+}
+fn peer_limit(limit: &Value) -> Result<u32, SdkError> {
+    limit
+        .as_u64()
+        .and_then(|limit| u32::try_from(limit).ok())
+        .filter(|limit| (1..=PEER_ANNOUNCEMENT_LIMIT as u32).contains(limit))
+        .ok_or_else(invalid)
+}
 fn unknown() -> SdkError {
     SdkError {
         code: -32801,
@@ -219,6 +346,7 @@ pub(super) struct Request {
 }
 pub(super) enum QueryResult {
     Value(Value),
+    PeerHistory(futures_channel::oneshot::Receiver<Result<Value, SdkError>>),
     Read {
         receiver: futures_channel::oneshot::Receiver<Result<StateReadResult, StateReadError>>,
         at: Hash,
@@ -249,6 +377,9 @@ impl JamSyncService {
             .map_err(|_| unavailable())?;
         match response.await.map_err(|_| unavailable())?? {
             QueryResult::Value(value) => Ok(value),
+            QueryResult::PeerHistory(receiver) => {
+                receiver.await.map_err(|_| peer_history_unavailable())?
+            }
             QueryResult::Read {
                 receiver,
                 at,
@@ -409,12 +540,15 @@ impl State {
         let value = match (method, p.as_slice()) {
             ("jam_parameters", []) => self.sdk_parameters(),
             ("jam_peerAnnouncedBlocks", [limit]) => {
-                let limit = limit
-                    .as_u64()
-                    .and_then(|limit| usize::try_from(limit).ok())
-                    .filter(|limit| (1..=PEER_ANNOUNCEMENT_LIMIT).contains(limit))
-                    .ok_or_else(invalid)?;
-                self.sdk.peer_announced_blocks(limit)
+                self.sdk.peer_announced_blocks(peer_limit(limit)? as usize)
+            }
+            ("jam_peerAnnouncedHistory", [at, limit]) => {
+                let hash = b64(at)?;
+                let limit = peer_limit(limit)?;
+                if self.stopped {
+                    return Err(peer_history_unavailable());
+                }
+                return self.sdk.start_peer_history(hash, limit);
             }
             ("jam_block", [selector]) => {
                 let hash = match selector.as_str() {

@@ -7,6 +7,7 @@ use super::{
     InsertFailure, REPAIR_LIMIT,
     connection::{Conn, InFlight},
     log::{End, Hex, Opt, Tag, Token, direction_str, elapsed_ms, event, request_ended},
+    sdk::peer_history_unavailable,
     warp::warp_token,
 };
 use crate::{log, platform::PlatformRef};
@@ -113,6 +114,10 @@ impl<P: PlatformRef> Conn<'_, P> {
                 .map(|block| block.header.encode(self.params).len() + block.body.len())
                 .sum::<usize>()
         );
+        if let Some(history) = self.history.take() {
+            history.complete(blocks, self.params);
+            return Ok(());
+        }
         let request = r.expected;
         if *self.root_probe == Some(request.hash)
             && request.direction == Direction::DescendingInclusive
@@ -189,6 +194,10 @@ impl<P: PlatformRef> Conn<'_, P> {
             return Err(End::UnexpectedResponse);
         };
         request_ended!(self, "jam-block-request-ended", r, "failed", error = ?reason);
+        if let Some(history) = self.history.take() {
+            let _ = history.reply.send(Err(peer_history_unavailable()));
+            return Ok(());
+        }
         let request = r.expected;
         if self.warp.is_some()
             || !matches!(
@@ -363,6 +372,21 @@ impl<P: PlatformRef> Conn<'_, P> {
         Ok(())
     }
 
+    /// Uses an idle CE 128 slot even when verified imports are paused.
+    pub(super) async fn request_peer_history(&mut self) -> Result<(), End> {
+        let pending = self
+            .state
+            .lock()
+            .await
+            .sdk
+            .take_peer_history(self.peer_index);
+        if let Some(history) = pending {
+            self.queue_blocks(history.block_request(), "peer-announced-history")?;
+            self.history = Some(history);
+        }
+        Ok(())
+    }
+
     /// Requests the next blocks: the finalized root, the parent of a repair
     /// header, or an ascending batch from the cursor or the best block.
     pub(super) async fn request_blocks(&mut self) -> Result<(), End> {
@@ -409,29 +433,35 @@ impl<P: PlatformRef> Conn<'_, P> {
         } else {
             None
         };
+        drop(s);
         if let Some((request, purpose)) = request {
-            let Ok(id) = self.connection.request_blocks(request.clone()) else {
-                return Err(End::RequestRefused);
-            };
-            let tag = Tag::new(purpose);
-            let (hash, direction, max_blocks) = (
-                request.hash,
-                direction_str(&request.direction),
-                request.max_blocks,
-            );
-            self.requested = Some(InFlight::new(id, request, self.platform.now(), tag));
-            self.local_progress = true;
-            event!(
-                self,
-                "jam-block-request-queued",
-                slot = self.peer_index,
-                req = tag.req,
-                purpose = tag.purpose,
-                hash = Hex(&hash),
-                direction = direction,
-                max_blocks = max_blocks
-            );
+            self.queue_blocks(request, purpose)?;
         }
+        Ok(())
+    }
+
+    fn queue_blocks(&mut self, request: BlockRequest, purpose: &'static str) -> Result<(), End> {
+        let Ok(id) = self.connection.request_blocks(request.clone()) else {
+            return Err(End::RequestRefused);
+        };
+        let tag = Tag::new(purpose);
+        let (hash, direction, max_blocks) = (
+            request.hash,
+            direction_str(&request.direction),
+            request.max_blocks,
+        );
+        self.requested = Some(InFlight::new(id, request, self.platform.now(), tag));
+        self.local_progress = true;
+        event!(
+            self,
+            "jam-block-request-queued",
+            slot = self.peer_index,
+            req = tag.req,
+            purpose = tag.purpose,
+            hash = Hex(&hash),
+            direction = direction,
+            max_blocks = max_blocks
+        );
         Ok(())
     }
 }

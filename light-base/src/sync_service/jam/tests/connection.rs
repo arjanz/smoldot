@@ -300,6 +300,188 @@ fn peer_announcements_are_visible_without_verified_ancestry_until_disconnect() {
     });
 }
 
+fn peer_history_fixture(bad_slot: bool) -> (FakePlatform, String, Params, Final, Header, Header) {
+    let (platform, raw_spec, _, _) = fixture_setup();
+    let mut spec = with_checkpoint(&raw_spec, 4);
+    spec["jamsdk_disable_warp"] = json!(true);
+    spec["checkpoint"]["state_root"] = json!(hex::encode([0x42; 32]));
+    let spec = spec.to_string();
+    let parsed = parse(&spec);
+    let params = parsed.params();
+    let anchor = final_of(params, &parsed.checkpoint().unwrap().header);
+    let mut parent = fixture_header(params, 0);
+    parent.slot = anchor.slot - if bad_slot { 1 } else { 2 };
+    parent.parent = [0x99; 32];
+    let mut tip = parent.clone();
+    tip.slot = anchor.slot - 1;
+    tip.parent = parent.hash(params);
+    {
+        let mut peer = platform.0.lock().unwrap();
+        peer.responses.clear();
+        serve(&mut peer, params, &tip);
+        serve(&mut peer, params, &parent);
+        peer.handshake = handshake_frame(anchor.clone(), vec![final_of(params, &tip)]);
+    }
+    (platform, spec, params.clone(), anchor, tip, parent)
+}
+
+async fn wait_for_peer_history_tip(rpc: &mut RpcClient, tip: &str) {
+    within(5, "UP 0 history tip", async {
+        loop {
+            let response = rpc.call("jam_peerAnnouncedBlocks", json!([64])).await;
+            if response["result"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["header_hash"] == tip)
+            {
+                break;
+            }
+            smol::Timer::after(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+}
+
+#[test]
+fn peer_history_fetches_a_linked_ce128_prefix_without_changing_verified_state() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    smol::block_on(async {
+        let (platform, spec, params, anchor, tip, parent) = peer_history_fixture(false);
+        let hash = STANDARD.encode(tip.hash(&params));
+        let mut rpc = RpcClient::new(&platform, &spec);
+        for invalid in [
+            json!([hash, 0]),
+            json!([hash, 65]),
+            json!(["not a hash", 1]),
+        ] {
+            assert_eq!(
+                rpc.call("jam_peerAnnouncedHistory", invalid).await["error"]["code"],
+                -32602
+            );
+        }
+        assert_eq!(
+            rpc.call(
+                "jam_peerAnnouncedHistory",
+                json!([STANDARD.encode([0x33; 32]), 1])
+            )
+            .await["error"]["code"],
+            -32044
+        );
+        wait_for_peer_history_tip(&mut rpc, &hash).await;
+        let response = rpc.call("jam_peerAnnouncedHistory", json!([hash, 3])).await;
+        assert_eq!(
+            response["result"],
+            json!([
+                {"header_hash": hash, "parent_hash": STANDARD.encode(tip.parent), "slot": tip.slot, "verification": "peer_announced"},
+                {"header_hash": STANDARD.encode(tip.parent), "parent_hash": STANDARD.encode(parent.parent), "slot": parent.slot, "verification": "peer_announced"},
+            ])
+        );
+        assert_eq!(
+            platform.0.lock().unwrap().requests,
+            [BlockRequest {
+                hash: tip.hash(&params),
+                direction: Direction::DescendingInclusive,
+                max_blocks: 3,
+            }]
+        );
+        assert_eq!(
+            rpc.call("jam_block", json!(["best"])).await["result"]["header_hash"],
+            STANDARD.encode(anchor.hash)
+        );
+        assert_eq!(
+            rpc.call("jam_header", json!([hash])).await["error"]["code"],
+            -32801
+        );
+        assert_eq!(
+            rpc.call("jam_verificationContext", json!([hash, true]))
+                .await["error"]["code"],
+            -32801
+        );
+        rpc.remove().await;
+    });
+}
+
+#[test]
+fn peer_history_rejects_mismatched_hashes_and_non_decreasing_slots() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    smol::block_on(async {
+        for bad_slot in [false, true] {
+            let (platform, spec, params, _, tip, parent) = peer_history_fixture(bad_slot);
+            let tip_hash = tip.hash(&params);
+            if !bad_slot {
+                let mut peer = platform.0.lock().unwrap();
+                let wrong_block = peer.responses[&parent.hash(&params)].clone();
+                peer.responses.insert(tip_hash, wrong_block);
+            }
+            let hash = STANDARD.encode(tip_hash);
+            let mut rpc = RpcClient::new(&platform, &spec);
+            wait_for_peer_history_tip(&mut rpc, &hash).await;
+            let response = rpc.call("jam_peerAnnouncedHistory", json!([hash, 2])).await;
+            assert_eq!(response["error"]["code"], -32045, "{response}");
+            rpc.remove().await;
+        }
+    });
+}
+
+#[test]
+fn peer_history_cancellation_retires_its_opening_and_disconnect_fails_the_waiter() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    smol::block_on(async {
+        let (platform, spec, params, _, tip, _) = peer_history_fixture(false);
+        let hash = STANDARD.encode(tip.hash(&params));
+        let mut rpc = RpcClient::new(&platform, &spec);
+        wait_for_peer_history_tip(&mut rpc, &hash).await;
+        platform.0.lock().unwrap().io.stall_outbound = true;
+        let queue_history = |rpc: &mut RpcClient, id| {
+            rpc.client
+                .json_rpc_request(
+                    json!({"jsonrpc":"2.0", "id": id,
+                "method":"jam_peerAnnouncedHistory", "params":[hash, 2]})
+                    .to_string(),
+                    rpc.chain,
+                )
+                .unwrap();
+        };
+        queue_history(&mut rpc, 3);
+        until(|| platform.0.lock().unwrap().io.stalled_openings == 1).await;
+        rpc.client
+            .json_rpc_request(
+                json!({"jsonrpc":"2.0", "method":"jam_cancel", "params":[3]}).to_string(),
+                rpc.chain,
+            )
+            .unwrap();
+        assert_eq!(rpc.next().await["error"]["code"], -32800);
+        until(|| {
+            logged(&platform, "jam-block-request-ended")
+                .iter()
+                .any(|event| event.get("outcome").is_some_and(|v| v == "cancelled"))
+        })
+        .await;
+        queue_history(&mut rpc, 4);
+        platform.0.lock().unwrap().io.stall_outbound = false;
+        let response = rpc.next().await;
+        assert_eq!(response["id"], 4);
+        assert_eq!(response["result"].as_array().unwrap().len(), 2);
+        assert_eq!(platform.0.lock().unwrap().requests.len(), 1);
+        platform.0.lock().unwrap().io.stall_outbound = true;
+        queue_history(&mut rpc, 5);
+        until(|| platform.0.lock().unwrap().io.stalled_openings == 2).await;
+        {
+            let mut peer = platform.0.lock().unwrap();
+            peer.disconnect = true;
+            peer.io.dead_ports.push(4433);
+        }
+        let response = rpc.next().await;
+        assert_eq!(response["id"], 5);
+        assert_eq!(response["error"]["code"], -32044);
+        rpc.remove().await;
+    });
+}
+
 #[test]
 fn conservative_full_network_and_oversized_parameter_budgets() {
     let mut params = root_config().params;

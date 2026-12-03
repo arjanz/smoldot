@@ -37,7 +37,7 @@ const JAM_PIN_BYTES: usize = 4 * 1024 * 1024;
 const JAM_PIN_COUNT: usize = 512;
 
 /// The methods a JAM chain answers, as `rpc_methods` lists them.
-const METHODS: [&str; 16] = [
+const METHODS: [&str; 17] = [
     "chainSpec_v1_chainName",
     "chainSpec_v1_genesisHash",
     "chainSpec_v1_properties",
@@ -49,6 +49,7 @@ const METHODS: [&str; 16] = [
     "jam_parameters",
     "jam_block",
     "jam_peerAnnouncedBlocks",
+    "jam_peerAnnouncedHistory",
     "jam_parent",
     "jam_header",
     "jam_verificationContext",
@@ -352,7 +353,7 @@ pub(crate) async fn run_jam<P: PlatformRef>(
                                     platform.sleep(core::time::Duration::from_secs(30)).await;
                                     Err(sync_service::jam::SdkError {
                                         code: -32040,
-                                        message: "JAM proof request deadline elapsed",
+                                        message: "JAM SDK request deadline elapsed",
                                     })
                                 })
                                 .await;
