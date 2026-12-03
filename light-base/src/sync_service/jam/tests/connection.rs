@@ -225,6 +225,8 @@ fn peer_announcements_are_visible_without_verified_ancestry_until_disconnect() {
         {
             let mut peer = platform.0.lock().unwrap();
             peer.responses.clear();
+            // Exercise UP 0 while the peer remains connected and CE requests stall.
+            peer.io.stall_outbound = true;
             peer.handshake = handshake_frame(genesis.clone(), vec![leaf.clone()]);
             peer.handshake.extend(announcement_frame(
                 params,
