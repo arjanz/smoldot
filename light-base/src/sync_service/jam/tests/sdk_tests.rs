@@ -71,6 +71,36 @@ fn sdk_requires_continuous_ancestry_and_preserves_ids_roots() {
 }
 
 #[test]
+fn peer_announcements_are_bounded_and_prefer_headers_over_handshake_claims() {
+    let mut state = enabled();
+    let hash = [64; 32];
+    for slot in 0u8..=64 {
+        state
+            .sdk
+            .record_peer_announcement(0, [slot; 32], None, u32::from(slot));
+    }
+    state
+        .sdk
+        .record_peer_announcement(1, hash, Some([42; 32]), 62);
+    let super::super::sdk::QueryResult::Value(value) = state
+        .sdk_query("jam_peerAnnouncedBlocks", &json!([64]))
+        .unwrap()
+    else {
+        panic!("UP 0 snapshot is immediate")
+    };
+    let entries = value.as_array().unwrap();
+    assert_eq!(entries.len(), 64);
+    assert_eq!(entries.first().unwrap()["slot"], 63);
+    let known = entries
+        .iter()
+        .find(|row| row["header_hash"] == STANDARD.encode(hash))
+        .unwrap();
+    assert_eq!(known["slot"], 62);
+    assert_eq!(known["parent_hash"], STANDARD.encode([42; 32]));
+    assert_eq!(entries.last().unwrap()["slot"], 1);
+}
+
+#[test]
 fn provisional_roots_require_opt_in_and_conflicting_siblings_fail_closed() {
     let mut state = enabled();
     let parent = state.tree.finalized().clone();

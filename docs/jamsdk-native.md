@@ -63,11 +63,19 @@ remain available for header events.
 |---|---|---|
 | `jam_parameters` | `[]` | JIP-2 `V1` parameter object from the trusted spec and tracked validator dimensions |
 | `jam_block` | `["best" / "finalized" / hash]` | `{header_hash, slot}` |
+| `jam_peerAnnouncedBlocks` | `[limit]`, integer from 1 through 64 | `{header_hash, parent_hash, slot, verification: "peer_announced"}` array ordered by descending slot |
 | `jam_parent` | `[hash]` | Parent block descriptor, if retained |
 | `jam_header` | `[hash]` | Canonical JAM header bytes in hex |
 | `jam_verificationContext` | `[hash, allow_provisional]` | `{genesis_hash, header_hash, state_root, level}` |
 | `jam_stateValue` | `[hash, expected_root, key, allow_provisional]` | Proven value in base64, or proven absence `null` |
 | `jam_cancel` | `[original_request_id]` | Abort the original local query; original ID receives `-32800` if cancelled |
+
+`jam_peerAnnouncedBlocks` reports a bounded snapshot of UP 0 handshake claims
+and block announcements from current pinned connections. The cache for a
+connection is discarded when it ends. `parent_hash` is `null` when the peer
+only supplied a hash and slot. The `peer_announced` label describes the source;
+these observations supply no chain verification, global best selection or state
+roots and cannot populate the verified header or state APIs.
 
 Verification levels are `trusted_anchor`, `finalized`, and `provisional`.
 Queries are bounded by the configured maximum pending count (hard ceiling 64)

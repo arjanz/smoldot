@@ -1,15 +1,21 @@
 // SPDX-License-Identifier: GPL-3.0-or-later WITH Classpath-exception-2.0
 
-//! In-process SDK primitives. No RPC node is consulted; every value is checked
-//! against a root from the trusted anchor, a GRANDPA proof, or an authenticated
-//! child. The latter is explicitly provisional and requires opt-in.
+//! In-process SDK primitives. State reads are checked against a root from the
+//! trusted anchor, a GRANDPA proof, or an authenticated child. The latter is
+//! provisional and requires opt-in. The peer-announcement snapshot carries
+//! only unverified UP 0 observations. No RPC node is consulted.
 
 use super::{
-    JamSyncService, State,
+    JamSyncService, MAX_PEERS, State,
     reads::{StateRead, StateReadError, StateReadResult, Trust},
 };
-use alloc::{collections::BTreeMap, string::String, vec::Vec};
+use alloc::{
+    collections::{BTreeMap, VecDeque},
+    string::String,
+    vec::Vec,
+};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use core::cmp::Reverse;
 use serde_json::{Value, json};
 use smoldot::jam::{
     chain_spec::JamChainSpec, finality::VerifiedFinality, trie::StateRequest, types::Hash,
@@ -18,6 +24,14 @@ use smoldot::jam::{
 const HISTORY_COUNT: usize = 512;
 const HISTORY_BYTES: usize = 4 * 1024 * 1024;
 const READ_BYTES: u32 = 32 * 1024 * 1024;
+const PEER_ANNOUNCEMENT_LIMIT: usize = 64;
+
+#[derive(Clone, Copy)]
+struct PeerAnnouncement {
+    hash: Hash,
+    parent: Option<Hash>,
+    slot: u32,
+}
 
 #[derive(Clone)]
 pub(super) struct Record {
@@ -34,6 +48,7 @@ pub(super) struct SdkState {
     genesis: Hash,
     pub(super) continuous: bool,
     records: BTreeMap<Hash, Record>,
+    peer_announcements: [VecDeque<PeerAnnouncement>; MAX_PEERS],
 }
 
 impl SdkState {
@@ -44,6 +59,7 @@ impl SdkState {
             genesis: hash,
             continuous: spec.jamsdk_disable_warp(),
             records: BTreeMap::new(),
+            peer_announcements: Default::default(),
         };
         if let Some(root) = spec.genesis_state_root() {
             state.remember(Record {
@@ -77,7 +93,61 @@ impl SdkState {
             genesis: [0; 32],
             continuous: false,
             records: BTreeMap::new(),
+            peer_announcements: Default::default(),
         }
+    }
+
+    pub(super) fn record_peer_announcement(
+        &mut self,
+        peer: usize,
+        hash: Hash,
+        parent: Option<Hash>,
+        slot: u32,
+    ) {
+        if !self.continuous {
+            return;
+        }
+        let cache = &mut self.peer_announcements[peer];
+        let mut announcement = PeerAnnouncement { hash, parent, slot };
+        if let Some(index) = cache.iter().position(|entry| entry.hash == hash)
+            && let Some(previous) = cache.remove(index)
+            && announcement.parent.is_none()
+        {
+            announcement = previous;
+        }
+        if cache.len() == PEER_ANNOUNCEMENT_LIMIT {
+            cache.pop_front();
+        }
+        cache.push_back(announcement);
+    }
+
+    pub(super) fn clear_peer_announcements(&mut self, peer: usize) {
+        self.peer_announcements[peer].clear();
+    }
+
+    fn peer_announced_blocks(&self, limit: usize) -> Value {
+        let mut announcements: Vec<_> = self.peer_announcements.iter().flatten().copied().collect();
+        // Dedupe across connections, preferring a decoded header over a hash/slot claim.
+        announcements.sort_unstable_by_key(|entry| {
+            (
+                entry.hash,
+                Reverse(entry.parent.is_some()),
+                Reverse(entry.slot),
+            )
+        });
+        announcements.dedup_by_key(|entry| entry.hash);
+        announcements.sort_unstable_by_key(|entry| Reverse((entry.slot, entry.hash)));
+        Value::Array(
+            announcements
+                .iter()
+                .take(limit)
+                .map(|entry| {
+                    json!({"header_hash": STANDARD.encode(entry.hash),
+                        "parent_hash": entry.parent.map(|hash| STANDARD.encode(hash)),
+                        "slot": entry.slot, "verification": "peer_announced"})
+                })
+                .collect(),
+        )
     }
 
     pub(super) fn certified_root(&self, hash: &Hash) -> Option<Hash> {
@@ -338,6 +408,14 @@ impl State {
         let p = params.as_array().ok_or_else(invalid)?;
         let value = match (method, p.as_slice()) {
             ("jam_parameters", []) => self.sdk_parameters(),
+            ("jam_peerAnnouncedBlocks", [limit]) => {
+                let limit = limit
+                    .as_u64()
+                    .and_then(|limit| usize::try_from(limit).ok())
+                    .filter(|limit| (1..=PEER_ANNOUNCEMENT_LIMIT).contains(limit))
+                    .ok_or_else(invalid)?;
+                self.sdk.peer_announced_blocks(limit)
+            }
             ("jam_block", [selector]) => {
                 let hash = match selector.as_str() {
                     Some("best") => self.tree.best().hash(),

@@ -12,23 +12,31 @@ use super::{
 use crate::{log, platform::PlatformRef};
 use alloc::vec::Vec;
 use smoldot::jam::{
-    net, tree,
+    codec, net, tree,
     types::{Announcement, Block, BlockRequest, Direction, Handshake},
 };
 
 impl<P: PlatformRef> Conn<'_, P> {
     /// Takes the peer's handshake: its finalized head and leaves.
     pub(super) async fn handshake(&mut self, h: Handshake) {
-        if let Some(peer) = self.state.lock().await.discovery.pool.held(self.peer_index) {
-            event!(
-                self,
-                "jam-peer-connected",
-                slot = self.peer_index,
-                source = peer.source.as_str(),
-                address = peer.address(),
-                final_slot = h.final_.slot,
-                handshake_ms = elapsed_ms(self.platform, &self.started)
-            );
+        {
+            let mut state = self.state.lock().await;
+            if let Some(peer) = state.discovery.pool.held(self.peer_index) {
+                event!(
+                    self,
+                    "jam-peer-connected",
+                    slot = self.peer_index,
+                    source = peer.source.as_str(),
+                    address = peer.address(),
+                    final_slot = h.final_.slot,
+                    handshake_ms = elapsed_ms(self.platform, &self.started)
+                );
+            }
+            for block in core::iter::once(&h.final_).chain(&h.leaves) {
+                state
+                    .sdk
+                    .record_peer_announcement(self.peer_index, block.hash, None, block.slot);
+            }
         }
         self.advertisement_revision = 1;
         self.handshaken = true;
@@ -65,13 +73,21 @@ impl<P: PlatformRef> Conn<'_, P> {
             self.waiting_for_finality = None;
         }
         self.advertised = Some(a.final_);
-        let s = self.state.lock().await;
-        if a.header.slot > s.tree.finalized().slot()
-            && a.header.encode(self.params).len() <= s.header_bytes
-            && self.announcements.len() < REPAIR_LIMIT
-            && !self.announcements.contains(&a.header)
-        {
-            self.announcements.push_back(a.header);
+        let mut s = self.state.lock().await;
+        let encoded = a.header.encode(self.params);
+        if encoded.len() <= s.header_bytes {
+            s.sdk.record_peer_announcement(
+                self.peer_index,
+                codec::header_hash(&encoded),
+                Some(a.header.parent),
+                a.header.slot,
+            );
+            if a.header.slot > s.tree.finalized().slot()
+                && self.announcements.len() < REPAIR_LIMIT
+                && !self.announcements.contains(&a.header)
+            {
+                self.announcements.push_back(a.header);
+            }
         }
         Ok(())
     }

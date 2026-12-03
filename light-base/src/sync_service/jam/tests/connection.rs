@@ -204,6 +204,101 @@ fn external_frames_add_chain_follow_header_unpin_unfollow_and_reconnect() {
 }
 
 #[test]
+fn peer_announcements_are_visible_without_verified_ancestry_until_disconnect() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    smol::block_on(async {
+        let (platform, raw_spec, _, _) = fixture_setup();
+        let mut spec: Value = serde_json::from_str(&raw_spec).unwrap();
+        spec["jamsdk_disable_warp"] = json!(true);
+        let spec = spec.to_string();
+        let parsed = parse(&spec);
+        let params = parsed.params();
+        let genesis = final_of(params, parsed.genesis_header());
+        let mut announced = fixture_header(params, 0);
+        announced.parent = [0x99; 32];
+        let hash = announced.hash(params);
+        let leaf = Final {
+            hash: [0x88; 32],
+            slot: announced.slot - 1,
+        };
+        {
+            let mut peer = platform.0.lock().unwrap();
+            peer.responses.clear();
+            peer.handshake = handshake_frame(genesis.clone(), vec![leaf.clone()]);
+            peer.handshake.extend(announcement_frame(
+                params,
+                announced.clone(),
+                genesis.clone(),
+            ));
+        }
+        let mut rpc = RpcClient::new(&platform, &spec);
+        for invalid_limit in [
+            json!([0]),
+            json!([65]),
+            json!([true]),
+            json!([1.5]),
+            json!([]),
+        ] {
+            assert_eq!(
+                rpc.call("jam_peerAnnouncedBlocks", invalid_limit).await["error"]["code"],
+                -32602
+            );
+        }
+        let snapshot = within(5, "UP 0 snapshot", async {
+            loop {
+                let result = rpc.call("jam_peerAnnouncedBlocks", json!([2])).await;
+                if result["result"][0]["header_hash"] == STANDARD.encode(hash) {
+                    break result["result"].clone();
+                }
+                smol::Timer::after(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert_eq!(
+            snapshot,
+            json!([
+                {"header_hash": STANDARD.encode(hash), "parent_hash": STANDARD.encode(announced.parent),
+                  "slot": announced.slot, "verification": "peer_announced"},
+                {"header_hash": STANDARD.encode(leaf.hash), "parent_hash": null,
+                  "slot": leaf.slot, "verification": "peer_announced"},
+            ])
+        );
+        assert_eq!(
+            rpc.call("jam_block", json!(["best"])).await["result"]["header_hash"],
+            STANDARD.encode(genesis.hash)
+        );
+        assert_eq!(
+            rpc.call("jam_header", json!([STANDARD.encode(hash)])).await["error"]["code"],
+            -32801
+        );
+        assert_eq!(
+            rpc.call(
+                "jam_verificationContext",
+                json!([STANDARD.encode(hash), true])
+            )
+            .await["error"]["code"],
+            -32801
+        );
+        {
+            let mut peer = platform.0.lock().unwrap();
+            peer.disconnect = true;
+            peer.io.dead_ports.push(4433);
+        }
+        within(5, "disconnected UP 0 snapshot", async {
+            loop {
+                if rpc.call("jam_peerAnnouncedBlocks", json!([64])).await["result"] == json!([]) {
+                    break;
+                }
+                smol::Timer::after(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        rpc.remove().await;
+    });
+}
+
+#[test]
 fn conservative_full_network_and_oversized_parameter_budgets() {
     let mut params = root_config().params;
     params.epoch_len = 600;

@@ -261,6 +261,7 @@ pub(super) async fn connect_once<P: PlatformRef>(
     outcome.lasted = platform.now() - started;
     let mut s = state.lock().await;
     s.reads.release(peer_index, false);
+    s.sdk.clear_peer_announcements(peer_index);
     if s.proof_owner.is_some_and(|(owner, _)| owner == peer_index) {
         s.proof_owner = None;
     }

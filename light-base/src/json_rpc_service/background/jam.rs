@@ -37,7 +37,7 @@ const JAM_PIN_BYTES: usize = 4 * 1024 * 1024;
 const JAM_PIN_COUNT: usize = 512;
 
 /// The methods a JAM chain answers, as `rpc_methods` lists them.
-const METHODS: [&str; 15] = [
+const METHODS: [&str; 16] = [
     "chainSpec_v1_chainName",
     "chainSpec_v1_genesisHash",
     "chainSpec_v1_properties",
@@ -48,6 +48,7 @@ const METHODS: [&str; 15] = [
     "rpc_methods",
     "jam_parameters",
     "jam_block",
+    "jam_peerAnnouncedBlocks",
     "jam_parent",
     "jam_header",
     "jam_verificationContext",
