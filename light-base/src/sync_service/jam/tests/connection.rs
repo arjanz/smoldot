@@ -216,6 +216,7 @@ fn peer_announcements_are_visible_without_verified_ancestry_until_disconnect() {
         let params = parsed.params();
         let genesis = final_of(params, parsed.genesis_header());
         let mut announced = fixture_header(params, 0);
+        announced.slot = genesis.slot + 2;
         announced.parent = [0x99; 32];
         let hash = announced.hash(params);
         let leaf = Final {
@@ -676,8 +677,8 @@ fn external_missing_parent_announcement_retained_and_captured_ce128_used() {
         let params = parsed.params();
         let child = fixture_header(params, 1);
         let child_hash = child.hash(params);
-        let mut frames = bytes(&fixture("messages/up0.json")["handshake_frame_hex"]);
         let genesis = final_of(params, parsed.genesis_header());
+        let mut frames = handshake_frame(genesis.clone(), vec![]);
         frames.extend(announcement_frame(params, child, genesis));
         platform.0.lock().unwrap().handshake = frames;
         let service = sync_service(&platform, &parsed);
@@ -1151,7 +1152,7 @@ fn external_coalesced_up0_frames_progress_without_fresh_readiness_edges() {
         let parsed = parse(&spec);
         let params = parsed.params();
         let root = final_of(params, parsed.genesis_header());
-        let mut frames = bytes(&fixture("messages/up0.json")["handshake_frame_hex"]);
+        let mut frames = handshake_frame(root.clone(), vec![]);
         for header in &headers {
             frames.extend(announcement_frame(params, header.clone(), root.clone()));
         }
@@ -1201,7 +1202,7 @@ fn external_shutdown_cancels_pending_opening_without_timer_or_io_wakeup() {
 fn external_checkpoint_public_follow_header_and_older_peer_finality() {
     // Captured checkpoints in a non-saturated tail, a saturated pre-tail, and a
     // saturated tail whose next epoch must use the recovered winners.
-    let spec = parse(&fixture("chain-spec.polkajam.json").to_string());
+    let spec = parse(&fixture("safrole-genesis-spec.json").to_string());
     let [incomplete_tail, before_tail, tail] = checkpoint_cases(spec.params());
     let epoch_len = usize::try_from(spec.params().epoch_len).unwrap();
     for (anchor_index, tip_index) in [

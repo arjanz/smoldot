@@ -42,10 +42,7 @@ fn external_captured_finality_requests_are_deduplicated_and_notifications_follow
     let fixture = fixture("polkajam-grandpa.json");
     let spec = parse(&fixture["spec"].to_string());
     let mut state = state(Config::from_spec(&spec).unwrap());
-    for encoded in fixture["headers"].as_array().unwrap() {
-        let header = Header::decode(&state.params, &bytes(encoded)).unwrap();
-        state.insert(header, 1_900_000_000).unwrap();
-    }
+    load_legacy_headers(&mut state, &fixture);
     let snapshot = state.subscribe(16, false);
     let advertised = Final {
         hash: state.tree.best().hash(),
@@ -251,8 +248,7 @@ fn external_dead_first_child_escapes_through_bounded_announcement_repair() {
         let (platform, config, headers) = synthetic_driver(10, 32);
         let params = config.params.clone();
         let root = config.tree.finalized().hash();
-        let dead = bytes(&fixture("synthetic.json")["dead_header"]);
-        let dead = Header::decode(&params, &dead).unwrap();
+        let dead = synthetic_corpus().dead_header.clone();
         let dead_hash = dead.hash(&params);
         {
             let mut c = platform.0.lock().unwrap();

@@ -391,7 +391,7 @@ impl Control {
             return Err(Reset(Some(6), "no block"));
         }
         Ok(if oversize {
-            u32::try_from(FRAME_BYTES + 1)
+            u32::try_from(BLOCK_FRAME_BYTES + 1)
                 .unwrap()
                 .to_le_bytes()
                 .to_vec()
@@ -747,8 +747,36 @@ fn fixture(name: &str) -> Value {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let path = match name {
         "cert_vector.json" => root.join("src/jam_webtransport_cert/fixtures").join(name),
-        "synthetic.json" => root.join("src/sync_service/jam/fixtures").join(name),
         "polkajam-grandpa.json" => root.join("../lib/src/jam/finality/fixtures").join(name),
+        "safrole-genesis-spec.json" => root.join("../lib/src/jam/fixtures/gp081").join(name),
+        _ if name.starts_with("headers/") => {
+            static TRACE: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+            let trace = TRACE.get_or_init(|| {
+                serde_json::from_slice(include_bytes!(
+                    "../../../../lib/src/jam/fixtures/gp081/safrole.json"
+                ))
+                .unwrap()
+            });
+            let index: usize = name["headers/".len()..]
+                .trim_end_matches(".json")
+                .parse()
+                .unwrap();
+            let row = &trace[index + 1];
+            let slot_key = bytes(&row["state"]["11"]);
+            let items = [4, 6, 8, 11].map(|index| {
+                json!({
+                    "index": index, "key_hex":hex::encode(trie::state_key(index)),
+                    "value_hex":row["state"][index.to_string()],
+                })
+            });
+            return json!({
+                "header_hex": row["header"],
+                "header_hash": hex::encode(blake2b_256(&bytes(&row["header"]))),
+                "slot": u32::from_le_bytes(slot_key.try_into().unwrap()),
+                "seal_mode": row["seal_mode"],
+                "post_light_state": {"state_items":items},
+            });
+        }
         _ => root.join("../lib/src/jam/fixtures/polkajam").join(name),
     };
     serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
@@ -779,28 +807,49 @@ fn without_genesis_p256(spec: &mut Value) {
 }
 
 fn fixture_setup() -> (FakePlatform, String, Hash, Vec<u8>) {
-    let mut spec = fixture("chain-spec.polkajam.json");
+    let mut spec = fixture("safrole-genesis-spec.json");
     let cert = fixture("cert_vector.json");
     let identity = cert[0]["p256_id_text"].as_str().unwrap();
     spec["bootnodes_p256"] = json!([alloc::format!("{identity}@127.0.0.1:4433")]);
     // These scripted tests drive the one bootnode; genesis seeding has its own tests.
     without_genesis_p256(&mut spec);
-    let up = fixture("messages/up0.json");
-    let ce = fixture("messages/ce128.json");
-    let mut handshake = bytes(&up["handshake_frame_hex"]);
-    handshake.extend(bytes(&up["announcement_frame_hex"]));
-    let request = BlockRequest::decode(&bytes(&ce["request_frame_hex"])[4..]).unwrap();
-    let response = bytes(&ce["response_frame_hex"]);
+    let spec = spec.to_string();
+    let parsed = parse(&spec);
+    let params = parsed.params();
+    let genesis = final_of(params, parsed.genesis_header());
     let encoded = bytes(&fixture("headers/0000.json")["header_hex"]);
-    let platform = platform(Control {
+    let header = Header::decode(params, &encoded).unwrap();
+    let mut handshake = handshake_frame(genesis.clone(), vec![]);
+    handshake.extend(announcement_frame(params, header.clone(), genesis));
+    let mut control = Control {
         handshake,
-        responses: [(request.hash, response)].into(),
         supported: true,
         ..Control::default()
-    });
-    let spec = spec.to_string();
-    platform.0.lock().unwrap().io.params = Some(parse(&spec).params().clone());
-    (platform, spec, request.hash, encoded)
+    };
+    control.io.params = Some(params.clone());
+    serve(&mut control, params, &header);
+    (platform(control), spec, header.hash(params), encoded)
+}
+
+/// Supplies the historical header witnesses for independent GRANDPA proof tests.
+fn load_legacy_headers(state: &mut State, fixture: &Value) {
+    for encoded in fixture["headers"].as_array().unwrap() {
+        let header = Header::decode(&state.params, &bytes(encoded)).unwrap();
+        let parent = state.tree.get(&header.parent).unwrap().post_state();
+        let after = match &header.epoch_mark {
+            Some(mark) => LightState::from_parts(
+                parent.entropy(),
+                parent.epoch().pending.clone(),
+                mark.validators.clone(),
+                parent.epoch().sealing.clone(),
+                None,
+                header.slot,
+            ),
+            None => parent.clone(),
+        };
+        let witness = assume_verified(&state.params, &header, after);
+        state.tree.insert_verified(witness).unwrap();
+    }
 }
 
 fn platform(control: Control) -> FakePlatform {
@@ -1092,10 +1141,122 @@ fn event_driven<F: Future<Output = ()> + Send + 'static>(
     smol::block_on(executor.run(task));
 }
 
+/// A deterministic, draft-35 signed Tiny chain for scripted sync and fork tests.
+struct SignedTestChain {
+    spec: Value,
+    headers: Vec<Header>,
+    proofs: BTreeMap<Hash, Vec<u8>>,
+    dead_header: Header,
+}
+
+fn synthetic_corpus() -> &'static SignedTestChain {
+    use smoldot::jam::types::{EpochMark, SafroleState, ValidatorKey};
+    static CHAIN: std::sync::OnceLock<SignedTestChain> = std::sync::OnceLock::new();
+    CHAIN.get_or_init(|| {
+        smol::block_on(async {
+            let (key, ed25519) = grandpa_key(42).await;
+            let (secret, bandersnatch) = bandersnatch_key(b"synthetic Tiny chain");
+            let mut spec = fixture("chain-spec.polkajam.json");
+            let parsed = parse(&spec.to_string());
+            let params = parsed.params();
+            let validators = vec![
+                ValidatorKey {
+                    bandersnatch,
+                    ed25519,
+                    bls: [0; 144],
+                    metadata: [0; 128],
+                };
+                6
+            ];
+            let pairs = vec![(bandersnatch, ed25519); 6];
+            let mut genesis = parsed.genesis_header().clone();
+            genesis
+                .epoch_mark
+                .as_mut()
+                .unwrap()
+                .validators
+                .clone_from(&pairs);
+            let safrole = SafroleState {
+                pending_validators: validators.clone(),
+                epoch_root: [0; 144],
+                sealing: SealingSequence::Keys(vec![bandersnatch; params.epoch_len as usize]),
+                ticket_accumulator: vec![],
+            };
+            spec["genesis_header"] = json!(hex::encode(genesis.encode(params)));
+            let items = BTreeMap::from([
+                (4, safrole.encode(params)),
+                (6, vec![0; 128]),
+                (8, codec::encode_active_validators(&validators)),
+                (11, vec![0; 4]),
+            ]);
+            spec["genesis_state"] = json!(
+                items
+                    .into_iter()
+                    .map(|(n, bytes)| (hex::encode(trie::state_key(n)), hex::encode(bytes)))
+                    .collect::<BTreeMap<_, _>>()
+            );
+            spec["bootnodes_p256"] = json!([]);
+            let parsed = parse(&spec.to_string());
+            let params = parsed.params();
+            let mut parent = verified_genesis(
+                params,
+                genesis.clone(),
+                LightState::from_anchor(params, parsed.genesis_light_state()).unwrap(),
+            );
+            let mut headers = Vec::new();
+            let mut proofs = BTreeMap::new();
+            let mut dead_header = None;
+            for slot in 1..=600 {
+                let mut header = Header {
+                    parent: parent.hash(),
+                    prior_state_root: [0; 32],
+                    slot,
+                    epoch_mark: (slot % params.epoch_len == 0).then(|| EpochMark {
+                        entropy: parent.post_state().entropy()[0],
+                        tickets_entropy: parent.post_state().entropy()[1],
+                        validators: pairs.clone(),
+                    }),
+                    ..genesis.clone()
+                };
+                if slot == 4 {
+                    let mut dead = header.clone();
+                    dead.extrinsic_hash[0] ^= 1;
+                    dead_header = Some(seal_fallback(params, &parent, dead, &secret));
+                }
+                header = seal_fallback(params, &parent, header, &secret);
+                let set_id = (slot - 1) / params.epoch_len;
+                let proof = single_vote_justification(
+                    (&key, ed25519),
+                    (17, set_id),
+                    (final_of(params, &header), [0; 32]),
+                    &[],
+                    params,
+                )
+                .await;
+                parent = smoldot::jam::verify::verify_header(
+                    params,
+                    &parent,
+                    header.clone(),
+                    1_800_000_000,
+                )
+                .unwrap();
+                proofs.insert(parent.hash(), framed(proof));
+                headers.push(header);
+            }
+            SignedTestChain {
+                spec,
+                headers,
+                proofs,
+                dead_header: dead_header.unwrap(),
+            }
+        })
+    })
+}
+
 fn synthetic_driver(blocks: usize, capacity: usize) -> (FakePlatform, Config, Vec<Header>) {
-    let corpus = fixture("synthetic.json");
+    let corpus = synthetic_corpus();
     let (platform, boot_spec, _, _) = fixture_setup();
-    let mut spec = corpus["spec"].clone();
+    let mut spec = corpus.spec.clone();
     spec["bootnodes_p256"] =
         serde_json::from_str::<Value>(&boot_spec).unwrap()["bootnodes_p256"].clone();
     let mut config = Config::from_spec(&parse(&spec.to_string())).unwrap();
@@ -1110,13 +1271,7 @@ fn synthetic_driver(blocks: usize, capacity: usize) -> (FakePlatform, Config, Ve
     )
     .unwrap();
     config.max_blocks = capacity;
-    let headers: Vec<_> = corpus["headers"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .take(blocks)
-        .map(|raw| Header::decode(&config.params, &bytes(raw)).unwrap())
-        .collect();
+    let headers = corpus.headers[..blocks].to_vec();
     let tip = headers.last().unwrap();
     {
         let mut c = platform.0.lock().unwrap();
@@ -1126,12 +1281,7 @@ fn synthetic_driver(blocks: usize, capacity: usize) -> (FakePlatform, Config, Ve
             serve(&mut c, &config.params, header);
         }
         c.handshake = handshake_frame(final_of(&config.params, tip), vec![]);
-        for (hash, proof) in corpus["proofs"].as_object().unwrap() {
-            c.io.proofs.insert(
-                hex::decode(hash).unwrap().try_into().unwrap(),
-                framed(bytes(proof)),
-            );
-        }
+        c.io.proofs.clone_from(&corpus.proofs);
     }
     (platform, config, headers)
 }

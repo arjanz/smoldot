@@ -157,14 +157,7 @@ fn native_certificate_retains_signed_posterior_root_after_pruning() {
     let fixture = fixture("polkajam-grandpa.json");
     let spec = parse(&fixture["spec"].to_string());
     let mut state = state(Config::from_spec(&spec).unwrap());
-    for encoded in fixture["headers"].as_array().unwrap() {
-        state
-            .insert(
-                Header::decode(&state.params, &bytes(encoded)).unwrap(),
-                1_900_000_000,
-            )
-            .unwrap();
-    }
+    load_legacy_headers(&mut state, &fixture);
     state.sdk.continuous = true;
     for encoded in fixture["justifications"].as_array().unwrap() {
         let bytes = hex::decode(encoded.as_str().unwrap()).unwrap();
@@ -287,7 +280,7 @@ fn invalid_proof_is_distinct_from_peer_unavailability() {
 
 #[test]
 fn sdk_requires_selected_anchor_root_and_rejects_shared_authority_wrong_genesis() {
-    let mut full = fixture("chain-spec.polkajam.json");
+    let mut full = fixture("safrole-genesis-spec.json");
     full["jamsdk_disable_warp"] = json!(true);
     let spec = parse(&full.to_string());
     let root = spec.genesis_state_root().expect("full trusted export");

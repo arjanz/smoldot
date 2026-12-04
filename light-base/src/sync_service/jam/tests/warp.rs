@@ -102,56 +102,29 @@ fn early_end_of_the_warp_chain_fails_the_join() {
     });
 }
 
-/// A warp peer whose fragments are assembled from captured CE 130
-/// justifications and headers, not from a CE 153 capture. With `pruned`,
+/// A warp peer whose fragments are assembled from signed CE 130
+/// justifications and headers. With `pruned`,
 /// returns [`join_setup`] instead.
 fn warp_setup(pruned: bool) -> (FakePlatform, Config, Vec<Header>, Header) {
     if pruned {
         return join_setup();
     }
-    let fixture = fixture("polkajam-grandpa.json");
-    let config = Config::from_spec(&parse(&fixture["spec"].to_string())).unwrap();
-    let params = &config.params;
-    let headers: Vec<_> = (fixture["headers"].as_array().unwrap().iter())
-        .map(|h| Header::decode(params, &bytes(h)).unwrap())
-        .collect();
-    let limits = finality::Limits {
-        max_bytes: FRAME_BYTES,
-        max_ancestry_headers: 64,
-        max_ancestry_steps: 4096,
-    };
+    let (platform, config, headers) = synthetic_driver(38, 64);
     let mut fragments = codec::encode_natural(3);
     let mut target = None;
-    let mut proofs = BTreeMap::new();
-    for value in fixture["justifications"].as_array().unwrap() {
-        let raw = bytes(value);
-        let hash = Justification::decode(params, &raw, limits)
-            .unwrap()
-            .target()
-            .hash;
-        let header = headers.iter().find(|h| h.hash(params) == hash).unwrap();
-        if header.epoch_mark.is_some() {
-            fragments.extend([header.encode(params), raw.clone()].concat());
+    {
+        let mut control = platform.0.lock().unwrap();
+        for header in headers.iter().filter(|header| header.epoch_mark.is_some()) {
+            let proof = &control.io.proofs[&header.hash(&config.params)];
+            fragments.extend(header.encode(&config.params));
+            fragments.extend(&proof[4..]);
             target = Some(header.clone());
         }
-        proofs.insert(hash, framed(raw));
+        let tip = &headers[headers.len() - 2];
+        control.handshake = handshake_frame(final_of(&config.params, tip), vec![]);
+        control.io.warps = BTreeMap::from([(0, framed(fragments))]);
     }
-    let tip = &headers[headers.len() - 2]; // Last fixture header has no captured proof.
-    let mut control = Control {
-        handshake: handshake_frame(final_of(params, tip), vec![]),
-        supported: true,
-        io: IoState {
-            params: Some(params.clone()),
-            proofs,
-            warps: BTreeMap::from([(0, framed(fragments))]),
-            ..IoState::default()
-        },
-        ..Control::default()
-    };
-    for header in &headers {
-        serve(&mut control, params, header);
-    }
-    (platform(control), config, headers, target.unwrap())
+    (platform, config, headers, target.unwrap())
 }
 
 fn join_vector() -> Value {
@@ -267,7 +240,7 @@ fn join_setup() -> (FakePlatform, Config, Vec<Header>, Header) {
 }
 
 #[test]
-fn assembled_warp_reanchors_stops_followers_then_imports_and_finalizes() {
+fn captured_warp_reanchors_stops_followers_and_rejects_legacy_descendant() {
     smol::block_on(async {
         for full_range in [false, true] {
             let (platform, config, headers, target) = warp_setup(true);
@@ -285,30 +258,26 @@ fn assembled_warp_reanchors_stops_followers_then_imports_and_finalizes() {
             oracle_state.apply_warp(0, oracle_join).unwrap();
             let oracle = oracle_state.tree.finalized().clone();
             let driver = drive_scripted(&platform, &params, &state, 0, 1);
-            while_driving(10, "warp", driver, async {
-                yield_until(async || old.new_blocks.is_closed()).await;
-                let follow = {
-                    let mut s = state.lock().await;
-                    assert_eq!(s.tree.finalized().hash(), target_hash);
-                    assert_eq!(s.tree.finalized().post_state(), oracle.post_state());
-                    assert_eq!(s.authorities.set_id(), 3);
-                    s.subscribe(16, false)
-                };
-                assert_eq!(
-                    blake2b_256(&follow.finalized_block_scale_encoded_header),
-                    target_hash
-                );
-                // The child imports on top of F and is finalized.
-                loop {
-                    let notification = follow.new_blocks.recv().await.unwrap();
-                    if matches!(notification, Notification::Finalized { .. })
-                        && state.lock().await.tree.finalized().slot() > target.slot
-                    {
-                        break;
-                    }
-                }
-            })
-            .await;
+            // The legacy capture still provides interoperable CE 129 proofs at
+            // F. Its child predates Thin VRFs and must never advance the tree.
+            within(10, "rejecting the legacy child after warp", driver).await;
+            assert!(old.new_blocks.is_closed());
+            let mut s = state.lock().await;
+            assert_eq!(s.tree.finalized().hash(), target_hash);
+            assert_eq!(s.tree.finalized().post_state(), oracle.post_state());
+            assert_eq!(s.tree.best().hash(), target_hash);
+            assert_eq!(s.authorities.set_id(), 3);
+            let follow = s.subscribe(16, false);
+            drop(s);
+            assert_eq!(
+                blake2b_256(&follow.finalized_block_scale_encoded_header),
+                target_hash
+            );
+            assert!(
+                logged(&platform, "jam-header-rejected")
+                    .iter()
+                    .any(|entry| { entry["error"].contains("BadSealSignature") })
+            );
             assert!(!logged(&platform, "jam-warp-applied").is_empty());
             let slot = target.slot.to_string();
             let joins = logged(&platform, "jam-warp-join-selected");
@@ -712,6 +681,7 @@ fn typed_proof_resets_release_reservation_without_disconnecting() {
                 let mut c = platform.0.lock().unwrap();
                 c.io.warps.clear();
                 c.io.proof_resets.push_back(raw);
+                c.io.proofs.clear();
             }
             let state = driver_state(config);
             let driver = drive_scripted(&platform, &params, &state, 0, 1);
@@ -726,7 +696,11 @@ fn typed_proof_resets_release_reservation_without_disconnecting() {
             assert!(s.reserve_proof(1, &final_of(&params, tip)).is_some());
             let c = platform.0.lock().unwrap();
             assert_eq!(c.attempts, 1);
-            assert_eq!(c.io.proof_requests.len(), 1);
+            let requests: std::collections::BTreeSet<_> = c.io.proof_requests.iter().collect();
+            // Markless blocks before the first unsigned epoch change can each
+            // receive a separate lookup. Never repeatedly request one target.
+            assert_eq!(requests.len(), c.io.proof_requests.len());
+            assert!((1..=usize::try_from(params.epoch_len).unwrap()).contains(&requests.len()));
         });
     }
 }
@@ -818,22 +792,24 @@ fn staged_join_failure_is_atomic_for_header_state_and_tree_errors() {
 #[test]
 fn join_epoch_finality_rotates_exactly_once_and_finalizes_child() {
     smol::block_on(async {
-        let vector = join_vector();
-        let epoch = &vector["epoch_join_regression"];
-        let spec = parse(&vector["spec"].to_string());
+        let spec = parse(&fixture("safrole-genesis-spec.json").to_string());
         let params = spec.params();
-        let header = |name: &str| Header::decode(params, &bytes(&epoch[name])).unwrap();
+        // The GP 0.8.1 conformance trace switches epochs at block 24.
+        let [previous_record, finalized_record, child_record] =
+            [22, 23, 24].map(|index| fixture(&alloc::format!("headers/{index:04}.json")));
+        let header =
+            |record: &Value| Header::decode(params, &bytes(&record["header_hex"])).unwrap();
         let (f, p, child) = (
-            header("finalized_header_hex"),
-            header("parent_header_hex"),
-            header("child_header_hex"),
+            header(&finalized_record),
+            header(&previous_record),
+            header(&child_record),
         );
-        let f_root: Hash = bytes(&epoch["finalized_post_state_root"])
-            .try_into()
-            .unwrap();
-        assert_eq!(f_root, child.prior_state_root);
-        let state_items = |name: &str| -> Vec<(trie::StateKey, Vec<u8>)> {
-            (epoch[name].as_array().unwrap().iter())
+        let f_root = child.prior_state_root;
+        let state_items = |record: &Value| -> Vec<(trie::StateKey, Vec<u8>)> {
+            record["post_light_state"]["state_items"]
+                .as_array()
+                .unwrap()
+                .iter()
                 .map(|item| {
                     let key = bytes(&item["key_hex"]).try_into().unwrap();
                     (key, bytes(&item["value_hex"]))
@@ -846,15 +822,11 @@ fn join_epoch_finality_rotates_exactly_once_and_finalizes_child() {
             LightState::from_anchor(params, &state).unwrap()
         };
         // Anchoring at F on its posterior state equals verifying F on top of P.
-        let parent = verified_genesis(
-            params,
-            p.clone(),
-            anchor(&state_items("parent_state_items")),
-        );
+        let parent = verified_genesis(params, p.clone(), anchor(&state_items(&previous_record)));
         let stepped =
             smoldot::jam::verify::verify_header(params, &parent, f.clone(), 1_900_000_000).unwrap();
         assert_eq!(
-            anchor(&state_items("finalized_state_items")),
+            anchor(&state_items(&finalized_record)),
             *stepped.post_state()
         );
         let (key_a, a) = grandpa_key(77).await;
@@ -953,7 +925,7 @@ fn join_epoch_finality_rotates_exactly_once_and_finalizes_child() {
                     w.authenticate(params, &f_proof, limits.proof).is_err(),
                     "cannot consume F twice"
                 );
-                w.items = state_items("finalized_state_items");
+                w.items = state_items(&finalized_record);
                 if tree_full {
                     s.tree_config.max_bytes = 1;
                     assert!(s.apply_warp(0, w).is_err());
