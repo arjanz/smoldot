@@ -97,6 +97,21 @@ read/request capacity busy, `-32042` means unsafe warp-enabled profile,
 parameters. Dropping the frontend cancels owned pending query futures and
 subscriptions. No external RPC endpoint is consulted.
 
+## Direct CE 133 submission
+
+The typed native client submits canonical work-package bytes and manifest-ordered
+extrinsics through a chain-owned operation. It verifies C(5), C(6) and C(8) at
+one finalized root for the current wall-clock epoch, calculates the GP 0.8.1
+core rotation and checks the package's recent anchor before writing.
+
+The submission uses JAMNP-S version 1 over a separate UDP QUIC builder
+connection. TLS pins the selected validator's Ed25519 key from C(8), checks
+its derived DNS SAN and verifies the handshake signature. The client presents
+an ephemeral Ed25519 certificate. Completion requires the package and
+extrinsic frames, the local FIN and a clean, empty peer FIN. Another guarantor
+can be tried during connection setup. Once a stream may have carried the
+submission, a failure reports uncertain delivery and releases its owner.
+
 ## Verification
 
 ```sh

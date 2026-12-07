@@ -48,6 +48,13 @@ impl Runtime {
         &self,
         task: impl Future<Output = ()> + Send + 'static,
     ) -> io::Result<tokio::task::AbortHandle> {
+        self.with_runtime(|runtime| runtime.spawn(task).abort_handle())
+    }
+
+    pub(super) fn with_runtime<T>(
+        &self,
+        run: impl FnOnce(&tokio::runtime::Runtime) -> T,
+    ) -> io::Result<T> {
         let mut runtime = self.inner.lock();
         if self.closed.load(Ordering::Acquire) {
             return Err(io::Error::new(
@@ -64,7 +71,7 @@ impl Runtime {
                     .build()?,
             );
         }
-        Ok(runtime.as_ref().unwrap().spawn(task).abort_handle())
+        Ok(run(runtime.as_ref().unwrap()))
     }
 
     pub(super) fn shutdown(&self) {

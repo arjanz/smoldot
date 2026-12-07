@@ -15,8 +15,17 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-use alloc::borrow::Cow;
-use core::{fmt, net::IpAddr, ops, panic::UnwindSafe, pin::Pin, str, time::Duration};
+use alloc::{borrow::Cow, boxed::Box, vec::Vec};
+use core::{
+    fmt,
+    net::{IpAddr, SocketAddr},
+    ops,
+    panic::UnwindSafe,
+    pin::Pin,
+    str,
+    time::Duration,
+};
+use futures_util::future::BoxFuture;
 
 pub use smoldot::libp2p::read_write;
 
@@ -33,6 +42,22 @@ mod with_prefix;
 pub use default::DefaultPlatform;
 
 pub use with_prefix::WithPrefix;
+
+/// A local or peer-side failure during a direct JAM builder exchange.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, derive_more::Display, derive_more::Error)]
+#[display("{_0}")]
+pub struct JamBuilderError(#[error(not(source))] pub &'static str);
+
+/// One authenticated CE 133 stream. Dropping it cancels its own exchange.
+pub trait JamBuilderStream: Send {
+    /// Attempt exactly one submission, completing only after both clean FINs.
+    fn submit(
+        self: Box<Self>,
+        core: u16,
+        package: Vec<u8>,
+        extrinsics: Vec<u8>,
+    ) -> BoxFuture<'static, Result<(), JamBuilderError>>;
+}
 
 /// Access to a platform's capabilities.
 ///
@@ -236,6 +261,17 @@ pub trait PlatformRef: UnwindSafe + Clone + Send + Sync + 'static {
     ) -> Self::MultiStreamConnectFuture {
         let _ = peer_public_key;
         self.connect_multistream(address)
+    }
+
+    /// Authenticates a JAM guarantor and reserves a stream before sending any bytes.
+    /// Platforms without native JAM builder support return an error without dialing.
+    fn open_jam_builder(
+        &self,
+        _genesis: [u8; 32],
+        _endpoint: SocketAddr,
+        _expected_key: [u8; 32],
+    ) -> BoxFuture<'static, Result<Box<dyn JamBuilderStream>, JamBuilderError>> {
+        Box::pin(async { Err(JamBuilderError("JAM builder transport unavailable")) })
     }
 
     /// Queues the opening of an additional outbound substream.

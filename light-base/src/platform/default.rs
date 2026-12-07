@@ -35,12 +35,14 @@
 //! ```
 //!
 
+#[path = "native_jam_builder.rs"]
+mod native_jam_builder;
 #[path = "native_webtransport.rs"]
 mod native_webtransport;
 
 use super::{
-    Address, ConnectionType, IpAddr, LogLevel, MultiStreamAddress, MultiStreamWebRtcConnection,
-    PlatformRef, SubstreamDirection, with_buffers,
+    Address, ConnectionType, IpAddr, JamBuilderError, JamBuilderStream, LogLevel,
+    MultiStreamAddress, MultiStreamWebRtcConnection, PlatformRef, SubstreamDirection, with_buffers,
 };
 
 use alloc::{borrow::Cow, sync::Arc};
@@ -452,6 +454,24 @@ impl PlatformRef for Arc<DefaultPlatform> {
 
     fn open_out_substream(&self, connection: &mut Self::MultiStream) {
         connection.open();
+    }
+
+    fn open_jam_builder(
+        &self,
+        genesis: [u8; 32],
+        endpoint: SocketAddr,
+        expected_key: [u8; 32],
+    ) -> future::BoxFuture<'static, Result<Box<dyn JamBuilderStream>, JamBuilderError>> {
+        let platform = self.clone();
+        Box::pin(async move {
+            native_jam_builder::open(
+                &platform.native_webtransport,
+                genesis,
+                endpoint,
+                expected_key,
+            )
+            .await
+        })
     }
 
     fn next_substream<'a>(

@@ -105,7 +105,7 @@ pub(super) struct Record {
 }
 
 pub(super) struct SdkState {
-    genesis: Hash,
+    pub(super) genesis: Hash,
     pub(super) continuous: bool,
     records: BTreeMap<Hash, Record>,
     peer_announcements: [VecDeque<PeerAnnouncement>; MAX_PEERS],
@@ -451,6 +451,18 @@ impl State {
             .get(hash)
             .map(|r| (r.parent, r.slot, r.encoded.clone()))
             .ok_or_else(unknown)
+    }
+
+    pub(super) fn sdk_header_link(&self, hash: &Hash) -> Option<(Hash, u32)> {
+        self.tree
+            .get(hash)
+            .map(|header| (header.parent(), header.slot()))
+            .or_else(|| {
+                self.sdk
+                    .records
+                    .get(hash)
+                    .map(|record| (record.parent, record.slot))
+            })
     }
 
     pub(super) fn sdk_context(&self, hash: &Hash, allow: bool) -> Result<Record, SdkError> {

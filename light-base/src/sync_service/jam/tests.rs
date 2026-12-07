@@ -37,6 +37,7 @@ mod grandpa;
 mod reads;
 mod rpc;
 mod sdk_tests;
+mod submission;
 mod warp;
 
 impl Default for StateReads {
@@ -228,6 +229,7 @@ struct Control {
     starve: bool,
     queued: bool,
     clock_shift: Duration,
+    builder: submission::BuilderControl,
     io: IoState,
 }
 
@@ -472,7 +474,14 @@ impl PlatformRef for FakePlatform {
     type StreamUpdateFuture<'a> = BoxFuture<'a, ()>;
     type NextSubstreamFuture<'a> = BoxFuture<'a, Option<(FakeStream, SubstreamDirection)>>;
     fn now_from_unix_epoch(&self) -> Duration {
-        Duration::from_secs(1_800_000_000)
+        Duration::from_secs(
+            self.0
+                .lock()
+                .unwrap()
+                .builder
+                .clock
+                .unwrap_or(1_800_000_000),
+        )
     }
     fn now(&self) -> Instant {
         Instant::now() + self.0.lock().unwrap().clock_shift
@@ -571,6 +580,15 @@ impl PlatformRef for FakePlatform {
                 local_tls_certificate_sha256: [0; 32],
             }
         })
+    }
+    fn open_jam_builder(
+        &self,
+        _: Hash,
+        endpoint: core::net::SocketAddr,
+        key: Hash,
+    ) -> BoxFuture<'static, Result<Box<dyn platform::JamBuilderStream>, platform::JamBuilderError>>
+    {
+        self.open_scripted_builder(endpoint, key)
     }
     fn open_out_substream(&self, connection: &mut FakeConnection) {
         let ce = connection.number != 0;

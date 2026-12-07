@@ -366,6 +366,8 @@ impl State {
 pub(crate) struct JamSyncService {
     to_background: async_channel::Sender<SubscribeRequest>,
     to_sdk: Option<async_channel::Sender<sdk::Request>>,
+    submission_state: Option<Arc<async_lock::Mutex<State>>>,
+    submission: async_lock::Mutex<()>,
 }
 
 /// See [`JamSyncService::subscribe_all`].
@@ -380,12 +382,38 @@ impl JamSyncService {
     pub(crate) fn new<P: PlatformRef>(platform: P, log_name: String, config: Config) -> Self {
         let (to_background, from_foreground) = async_channel::bounded(16);
         let (to_sdk, sdk_requests) = async_channel::bounded(64);
+        let pool = Pool::new(
+            config.peers,
+            config.genesis,
+            usize::from(config.params.max_validators),
+        );
+        let params = config.params.clone();
+        let state = Arc::new(async_lock::Mutex::new(State {
+            sdk: config.sdk,
+            reads: StateReads::new(MAX_PEERS),
+            tree: config.tree,
+            params: config.params,
+            subscribers: Vec::new(),
+            stopped: false,
+            header_bytes: config.header_bytes,
+            authorities: config.authorities,
+            max_blocks: config.max_blocks,
+            proof_owner: None,
+            proof_attempts: Vec::new(),
+            tree_config: config.tree_config,
+            warp_owner: None,
+            warp_revision: 0,
+            root_refusals: None,
+            peer_count: MAX_PEERS,
+            discovery: Discovery::new(pool),
+        }));
         platform.spawn_task(
             alloc::format!("jam-sync-{log_name}").into(),
             run(
                 platform.clone(),
                 log_name,
-                config,
+                params,
+                state.clone(),
                 from_foreground,
                 sdk_requests,
             ),
@@ -393,6 +421,8 @@ impl JamSyncService {
         Self {
             to_background,
             to_sdk: Some(to_sdk),
+            submission_state: Some(state),
+            submission: async_lock::Mutex::new(()),
         }
     }
 
@@ -420,60 +450,41 @@ impl JamSyncService {
 async fn run<P: PlatformRef>(
     platform: P,
     log_name: String,
-    config: Config,
+    params: Params,
+    state: Arc<async_lock::Mutex<State>>,
     rx: async_channel::Receiver<SubscribeRequest>,
     sdk_requests: async_channel::Receiver<sdk::Request>,
 ) {
     // Slots keep their index for life; only their candidate changes.
     let slots = MAX_PEERS;
-    let pool = Pool::new(
-        config.peers,
-        config.genesis,
-        usize::from(config.params.max_validators),
-    );
-    // Bounded by 16 bootnodes plus `max_validators`, once per start.
-    let count = |source| pool.candidates().filter(|p| p.source == source).count();
-    log!(
-        &platform,
-        Debug,
-        &log_name,
-        "jam-pool-initial",
-        bootnodes = count(Source::Bootnode),
-        genesis = count(Source::Genesis),
-        max_discovered = config.params.max_validators,
-        slots = slots
-    );
-    for (index, peer) in pool.candidates().enumerate() {
+    {
+        let state = state.lock().await;
+        let pool = &state.discovery.pool;
+        // Bounded by 16 bootnodes plus `max_validators`, once per start.
+        let count = |source| pool.candidates().filter(|p| p.source == source).count();
         log!(
             &platform,
             Debug,
             &log_name,
-            "jam-pool-candidate",
-            index = index,
-            source = peer.source.as_str(),
-            address = peer.address(),
-            p256 = peer.identity.to_text()
+            "jam-pool-initial",
+            bootnodes = count(Source::Bootnode),
+            genesis = count(Source::Genesis),
+            max_discovered = params.max_validators,
+            slots = slots
         );
+        for (index, peer) in pool.candidates().enumerate() {
+            log!(
+                &platform,
+                Debug,
+                &log_name,
+                "jam-pool-candidate",
+                index = index,
+                source = peer.source.as_str(),
+                address = peer.address(),
+                p256 = peer.identity.to_text()
+            );
+        }
     }
-    let state = Arc::new(async_lock::Mutex::new(State {
-        sdk: config.sdk,
-        reads: StateReads::new(slots),
-        tree: config.tree,
-        params: config.params.clone(),
-        subscribers: Vec::new(),
-        stopped: false,
-        header_bytes: config.header_bytes,
-        authorities: config.authorities,
-        max_blocks: config.max_blocks,
-        proof_owner: None,
-        proof_attempts: Vec::new(),
-        tree_config: config.tree_config,
-        warp_owner: None,
-        warp_revision: 0,
-        root_refusals: None,
-        peer_count: slots,
-        discovery: Discovery::new(pool),
-    }));
     let foreground = async {
         loop {
             enum Foreground {
@@ -519,7 +530,7 @@ async fn run<P: PlatformRef>(
         peers_done.push(finished);
         let platform_ref = platform.clone();
         let log_name = log_name.clone();
-        let params = config.params.clone();
+        let params = params.clone();
         let state = state.clone();
         let cancelled = cancelled.clone();
         let origin = origin.clone();
@@ -557,6 +568,8 @@ mod log;
 mod reads;
 mod sdk;
 pub(crate) use sdk::SdkError;
+mod submission;
+pub use submission::JamSubmissionError;
 mod warp;
 
 #[cfg(all(test, feature = "std"))]

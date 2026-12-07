@@ -31,6 +31,8 @@ fn rpc_snapshot_with(
     let sync_service = Arc::new(JamSyncService {
         to_background,
         to_sdk: None,
+        submission_state: None,
+        submission: async_lock::Mutex::new(()),
     });
     platform.spawn_task("rpc-snapshot-test".into(), {
         let root = root.clone();

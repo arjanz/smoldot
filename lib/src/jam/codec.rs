@@ -31,6 +31,7 @@ pub enum DecodeError {
     InvalidParameters,
     MissingStateItem(u8),
     DuplicateStateItem(u8),
+    UnsortedDisputesRecords,
 }
 
 impl core::fmt::Display for DecodeError {
@@ -381,6 +382,22 @@ pub fn encode_active_validators(validators: &[ValidatorKey]) -> Vec<u8> {
     out
 }
 
+/// Decodes the offender set from C(5) and checks the four canonical sets.
+pub fn decode_offenders(bytes: &[u8]) -> Result<&[[u8; 32]], DecodeError> {
+    let mut input = Decoder::new(bytes);
+    let mut offenders = &[][..];
+    for _ in 0..4 {
+        let count = input.length(input.remaining().len() / 32)?;
+        let (hashes, _) = input.take(count * 32)?.as_chunks::<32>();
+        if hashes.windows(2).any(|pair| pair[0] >= pair[1]) {
+            return Err(DecodeError::UnsortedDisputesRecords);
+        }
+        offenders = hashes;
+    }
+    input.finish()?;
+    Ok(offenders)
+}
+
 /// Decodes C(6), four concatenated entropy hashes without a length prefix.
 pub fn decode_entropy(bytes: &[u8]) -> Result<Entropy, DecodeError> {
     complete(bytes, |input| {
@@ -518,7 +535,7 @@ impl GenesisLightState {
 }
 
 /// Returns the state key C(index) from the Gray Paper's state merklization.
-pub fn state_key(index: u8) -> [u8; 31] {
+pub const fn state_key(index: u8) -> [u8; 31] {
     let mut key = [0; 31];
     key[0] = index;
     key

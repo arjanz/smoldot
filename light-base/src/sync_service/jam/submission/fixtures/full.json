@@ -1,0 +1,22 @@
+{
+  "protocol_parameters": {
+    "core_count": 341,
+    "epoch_period": 600,
+    "rotation_period": 10
+  },
+  "slot": 605,
+  "core": 0,
+  "entropy": "11da6d1f761ddf9bdb4c9d6e5303ebd41f61858d0a5647a1a7bfe089bf921be9e12c22d4f162d9a012c9319233da5d3e923cc5e1029b8f90e47249c9ab256b357b0aa1735e5ba58d3236316c671fe4f00ed366ee72417c9ed02a53a8019e85b88c039ff7caa17ccebfcadc44bd9fce6a4b6699c4d03de2e3349aa1dc11193cd7",
+  "offenders": [
+    "0x43e08aedbce98c45b9d8bf6d4dd94b112d0bbf20967ac5eb544b55708c780013"
+  ],
+  "credential_indexes": [
+    16,
+    450,
+    1014
+  ],
+  "anchor": "0xc0564c5e0de0942589df4343ad1956da66797240e2a2f2d6f8116b5047768986",
+  "anchor_slot": 11,
+  "lookup_slot": 33,
+  "state_root": "0xf6967658df626fa39cbfb6014b50196d23bc2cfbfa71a7591ca7715472dd2b48"
+}

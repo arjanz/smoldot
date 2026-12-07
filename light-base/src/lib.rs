@@ -86,7 +86,12 @@
 extern crate alloc;
 
 use alloc::{borrow::ToOwned as _, boxed::Box, format, string::String, sync::Arc, vec, vec::Vec};
-use core::{num::NonZero, ops, time::Duration};
+use core::{
+    num::NonZero,
+    ops,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 use hashbrown::{HashMap, hash_map::Entry};
 use itertools::Itertools as _;
 use platform::PlatformRef;
@@ -111,7 +116,7 @@ pub mod network_service;
 pub mod platform;
 
 pub use json_rpc_service::{HandleRpcError, StatementProtocolConfig};
-pub use sync_service::jam::ConfigError as JamConfigError;
+pub use sync_service::jam::{ConfigError as JamConfigError, JamSubmissionError};
 
 /// See [`Client::add_chain`].
 #[derive(Debug, Clone)]
@@ -1209,6 +1214,55 @@ impl<TPlat: platform::PlatformRef, TChain> Client<TPlat, TChain> {
         };
 
         json_rpc_sender.queue_rpc_request(json_rpc_request)
+    }
+
+    /// Deliver one validated work package to a finalized-state-selected JAM guarantor.
+    ///
+    /// The package and concatenated extrinsics are the original binary CE 133
+    /// payloads, validated by the caller against the package manifest. The
+    /// engine enforces the per-chain core and CE 133 byte limits. The returned
+    /// future owns the operation and dropping it cancels any in-flight read
+    /// or stream. Use a fresh `sent` flag per submission to track delivery
+    /// uncertainty when the future is cancelled.
+    pub fn jam_submit_work_package(
+        &self,
+        chain: ChainId,
+        core: u16,
+        package: Vec<u8>,
+        extrinsics: Vec<u8>,
+        timeout: Duration,
+        sent: Arc<AtomicBool>,
+    ) -> futures_util::future::BoxFuture<'static, Result<(), JamSubmissionError>> {
+        let operation = self.public_api_chains.get(chain.0).and_then(|chain| {
+            let running = self.chains_by_key.as_ref()?.get(&chain.key)?;
+            let ChainBackend::Jam(service) = &running.services else {
+                return None;
+            };
+            Some((
+                service.clone(),
+                chain.public_api_chain_destroyed_event.listen(),
+            ))
+        });
+        let platform = self.platform.clone();
+        Box::pin(async move {
+            let (service, destroyed) = operation.ok_or(JamSubmissionError {
+                code: -32602,
+                sent: false,
+                message: "chain ID does not select a JAM chain",
+            })?;
+            futures_lite::future::or(
+                async {
+                    destroyed.await;
+                    Err(JamSubmissionError {
+                        code: -32800,
+                        sent: sent.load(Ordering::Acquire),
+                        message: "JAM chain was removed during submission",
+                    })
+                },
+                service.submit_work_package(&platform, core, package, extrinsics, timeout, &sent),
+            )
+            .await
+        })
     }
 
     /// Subscribes to the lifecycle state of the given chain: bootstrap phase, peer presence and
