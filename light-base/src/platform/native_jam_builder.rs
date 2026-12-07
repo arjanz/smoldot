@@ -203,20 +203,21 @@ pub(super) async fn open(
     } else {
         (Ipv6Addr::UNSPECIFIED, 0).into()
     };
-    let endpoint = runtime
+    let config = client_config(genesis, expected_key)?;
+    let (endpoint, connecting) = runtime
         .with_runtime(|runtime| {
+            // Quinn uses the current Tokio context to start both drivers. Its
+            // futures can then be polled by the binding's non-Tokio owner.
             let _context = runtime.enter();
-            Endpoint::client(local_address)
+            let endpoint = Endpoint::client(local_address)
+                .map_err(|_| JamBuilderError("JAM UDP socket unavailable"))?;
+            let connecting = endpoint
+                .connect_with(config, remote, &peer_name(&expected_key))
+                .map_err(|_| JamBuilderError("JAM guarantor connection could not start"))?;
+            Ok::<_, JamBuilderError>((endpoint, connecting))
         })
-        .map_err(|_| JamBuilderError("JAM QUIC runtime unavailable"))?
-        .map_err(|_| JamBuilderError("JAM UDP socket unavailable"))?;
-    let connection = endpoint
-        .connect_with(
-            client_config(genesis, expected_key)?,
-            remote,
-            &peer_name(&expected_key),
-        )
-        .map_err(|_| JamBuilderError("JAM guarantor connection could not start"))?
+        .map_err(|_| JamBuilderError("JAM QUIC runtime unavailable"))??;
+    let connection = connecting
         .await
         .map_err(|_| JamBuilderError("JAM guarantor QUIC handshake failed"))?;
     let (send, receive) = connection
@@ -441,6 +442,46 @@ mod tests {
             exchange(vec![0x6a; 128 * 1024], Response::Fin).await,
             Ok(())
         );
+    }
+
+    #[tokio::test]
+    async fn platform_builder_runs_from_a_non_tokio_owner() {
+        use crate::platform::{DefaultPlatform, PlatformRef};
+
+        let (server, address, key) = server();
+        let (completed, outcome) = tokio::sync::oneshot::channel();
+        let owner = std::thread::spawn(move || {
+            assert!(tokio::runtime::Handle::try_current().is_err());
+            let platform = DefaultPlatform::new("ce133-test".into(), "0".into());
+            let result = futures_lite::future::block_on(futures_lite::future::or(
+                async {
+                    platform
+                        .open_jam_builder(GENESIS, address, key)
+                        .await?
+                        .submit(0, vec![0xff], Vec::new())
+                        .await
+                },
+                async {
+                    platform.sleep(TIMEOUT).await;
+                    Err(JamBuilderError("JAM builder test timed out"))
+                },
+            ));
+            let _ = completed.send(result);
+            platform.shutdown().unwrap();
+        });
+        tokio::time::timeout(TIMEOUT, async {
+            let connection = server.accept().await.unwrap().await.unwrap();
+            let (mut send, mut receive) = connection.accept_bi().await.unwrap();
+            assert_eq!(
+                receive.read_to_end(12).await.unwrap(),
+                [133, 3, 0, 0, 0, 0, 0, 0xff, 0, 0, 0, 0]
+            );
+            send.finish().unwrap();
+            assert_eq!(outcome.await.unwrap(), Ok(()));
+        })
+        .await
+        .unwrap();
+        owner.join().unwrap();
     }
 
     #[tokio::test]

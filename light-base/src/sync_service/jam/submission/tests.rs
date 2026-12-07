@@ -57,7 +57,12 @@ fn authenticated_assignments_and_context_offsets_match_tiny_and_full_vectors() {
         let slot = integer(&fixture["slot"]);
         let core = integer(&fixture["core"]) as u16;
         let rotation = Rotation::at(slot, &params).unwrap();
-        let active = codec::decode_active_validators(&params, validators).unwrap();
+        let mut active = codec::decode_active_validators(&params, validators).unwrap();
+        // These vectors supply test keys but no routable IP addresses. Make
+        // their original ports usable without changing any validator indexes.
+        for validator in &mut active {
+            validator.metadata[..16].copy_from_slice(&core::net::Ipv6Addr::LOCALHOST.octets());
+        }
         let expected_keys: Vec<_> = fixture["credential_indexes"]
             .as_array()
             .unwrap()
@@ -70,7 +75,7 @@ fn authenticated_assignments_and_context_offsets_match_tiny_and_full_vectors() {
             entries: alloc::vec![
                 (OFFENDERS_KEY, offenders),
                 (ENTROPY_KEY, bytes(&fixture["entropy"])),
-                (VALIDATORS_KEY, validators.to_vec()),
+                (VALIDATORS_KEY, codec::encode_active_validators(&active)),
             ],
             complete_to: VALIDATORS_KEY,
         };
