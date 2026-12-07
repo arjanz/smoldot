@@ -58,16 +58,21 @@ fn authenticated_assignments_and_context_offsets_match_tiny_and_full_vectors() {
         let core = integer(&fixture["core"]) as u16;
         let rotation = Rotation::at(slot, &params).unwrap();
         let mut active = codec::decode_active_validators(&params, validators).unwrap();
-        // These vectors supply test keys but no routable IP addresses. Make
-        // their original ports usable without changing any validator indexes.
-        for validator in &mut active {
+        // The published metadata has no reachable endpoints. Assign distinct
+        // loopback endpoints to its unchanged ordering of validator keys.
+        for (index, validator) in active.iter_mut().enumerate() {
             validator.metadata[..16].copy_from_slice(&core::net::Ipv6Addr::LOCALHOST.octets());
+            validator.metadata[16..18].copy_from_slice(&(40_000 + index as u16).to_le_bytes());
         }
-        let expected_keys: Vec<_> = fixture["credential_indexes"]
+        let expected_indexes: Vec<_> = fixture["credential_indexes"]
             .as_array()
             .unwrap()
             .iter()
-            .map(|index| active[integer(index) as usize].ed25519)
+            .map(|index| integer(index) as usize)
+            .collect();
+        let expected_keys: Vec<_> = expected_indexes
+            .iter()
+            .map(|index| active[*index].ed25519)
             .collect();
         let mut offenders = alloc::vec![0, 0, 0, 1];
         offenders.extend(bytes(&fixture["offenders"][0]));
@@ -84,7 +89,16 @@ fn authenticated_assignments_and_context_offsets_match_tiny_and_full_vectors() {
             routes.iter().map(|(_, key)| *key).collect::<Vec<_>>(),
             expected_keys,
         );
-        assert!(routes.iter().all(|(endpoint, _)| endpoint.port() != 0));
+        assert_eq!(
+            routes
+                .iter()
+                .map(|(endpoint, _)| endpoint.port())
+                .collect::<Vec<_>>(),
+            expected_indexes
+                .iter()
+                .map(|index| 40_000 + *index as u16)
+                .collect::<Vec<_>>(),
+        );
         assert_eq!(
             assigned_guarantors(&params, &range, &rotation, core_count)
                 .unwrap_err()

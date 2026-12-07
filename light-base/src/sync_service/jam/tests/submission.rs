@@ -86,6 +86,34 @@ impl JamBuilderStream for Builder {
     }
 }
 
+fn proof_nodes(entries: &[([u8; 31], Vec<u8>)], depth: usize, nodes: &mut Vec<[u8; 64]>) -> Hash {
+    let mut node = [0; 64];
+    match entries {
+        [] => return [0; 32],
+        [(key, value)] => {
+            node[1..32].copy_from_slice(key);
+            if value.len() <= 32 {
+                node[0] = 0x80 | value.len() as u8;
+                node[32..32 + value.len()].copy_from_slice(value);
+            } else {
+                node[0] = 0xc0;
+                node[32..].copy_from_slice(&blake2b_256(value));
+            }
+        }
+        _ => {
+            let split =
+                entries.partition_point(|(key, _)| key[depth / 8] & (128 >> (depth % 8)) == 0);
+            let mut left = proof_nodes(&entries[..split], depth + 1, nodes);
+            left[0] &= 0x7f;
+            let right = proof_nodes(&entries[split..], depth + 1, nodes);
+            node[..32].copy_from_slice(&left);
+            node[32..].copy_from_slice(&right);
+        }
+    }
+    nodes.push(node);
+    blake2b_256(&node)
+}
+
 struct SubmissionFixture {
     service: JamSyncService,
     state: Arc<async_lock::Mutex<State>>,
@@ -118,7 +146,9 @@ impl SubmissionFixture {
                 ),
             ),
         ];
-        let root = trie::state_root(&entries).unwrap();
+        let mut nodes = Vec::new();
+        let root = proof_nodes(&entries, 0, &mut nodes);
+        assert_eq!(trie::state_root(&entries).unwrap(), root);
         let mut state = root_state();
         state.sdk.continuous = true;
         state.params.epoch_len = 12;
@@ -155,10 +185,7 @@ impl SubmissionFixture {
         Self {
             service,
             state,
-            proof: StateResponse {
-                nodes: Vec::new(),
-                entries,
-            },
+            proof: StateResponse { nodes, entries },
             package,
             platform,
         }
